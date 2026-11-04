@@ -30,3 +30,7 @@ def raw_src_dir() -> Path:
 
 def download_log() -> Path:
     return data_dir() / "raw" / "download_log.jsonl"
+
+
+def parsed_dir() -> Path:
+    return data_dir() / "parsed"

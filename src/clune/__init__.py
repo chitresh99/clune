@@ -1,6 +1,9 @@
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 import typer
+
+if TYPE_CHECKING:
+    from clune.ingest.latex_parse import ParsedPaper
 
 app = typer.Typer(help="clune: multimodal RAG over arXiv", no_args_is_help=True)
 manifest_app = typer.Typer(help="Manage the paper manifest.", no_args_is_help=True)
@@ -66,9 +69,58 @@ def download(
 
 
 @app.command()
-def parse() -> None:
-    """Parse LaTeX and PDFs into structured JSON."""
-    raise NotImplementedError
+def parse(
+    ids: Annotated[list[str] | None, typer.Option("--id", help="Only these arXiv ids.")] = None,
+    force: Annotated[bool, typer.Option(help="Re-parse even if cached.")] = False,
+) -> None:
+    """Parse LaTeX sources into data/parsed/{id}.json."""
+    from clune import paths
+    from clune.ingest.download import latest_by_id, read_log
+    from clune.ingest.latex_parse import PARSER_VERSION, ParsedPaper, parse_tex
+
+    records = latest_by_id(read_log(paths.download_log()))
+    if ids:
+        unknown = set(ids) - set(records)
+        if unknown:
+            raise typer.BadParameter(f"not in download log: {sorted(unknown)}")
+        records = {k: v for k, v in records.items() if k in ids}
+
+    out_dir = paths.parsed_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    failed = 0
+    for arxiv_id, rec in sorted(records.items()):
+        src = rec.source
+        if rec.status != "ok" or src is None or src.dir is None or src.main_tex is None:
+            typer.echo(f"{arxiv_id:<12} skipped   ({rec.status}, no usable LaTeX source)")
+            continue
+        out = out_dir / f"{arxiv_id.replace('/', '_')}.json"
+        sha = src.archive.sha256 if src.archive else None
+        if out.exists() and not force:
+            old = ParsedPaper.model_validate_json(out.read_text())
+            if old.parser_version == PARSER_VERSION and old.source_sha256 == sha:
+                typer.echo(f"{arxiv_id:<12} cached    {_parse_summary(old)}")
+                continue
+        try:
+            parsed = parse_tex(paths.data_dir() / src.dir, src.main_tex, arxiv_id, rec.version, sha)
+        except Exception as e:  # noqa: BLE001 - one bad paper must not stop the corpus
+            failed += 1
+            typer.echo(f"{arxiv_id:<12} FAILED    {type(e).__name__}: {e}", err=True)
+            continue
+        tmp = out.with_suffix(".json.tmp")
+        tmp.write_text(parsed.model_dump_json(indent=1))
+        tmp.replace(out)
+        typer.echo(f"{arxiv_id:<12} parsed    {_parse_summary(parsed)}")
+    if failed:
+        raise typer.Exit(1)
+
+
+def _parse_summary(p: "ParsedPaper") -> str:
+    counts = p.warning_counts()
+    warn = ", ".join(f"{k}={v}" for k, v in counts.items()) or "-"
+    return (
+        f"eq={len(p.equations):<4} fig={len(p.figures):<3} tab={len(p.tables):<3} "
+        f"sec={len(p.sections):<3} macros={len(p.macros):<4} warnings={sum(counts.values()):<3} {warn}"
+    )
 
 
 @app.command()

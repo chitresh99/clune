@@ -221,3 +221,14 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+# data (keep folder structure, ignore contents)
+data/raw/**
+data/parsed/**
+data/pages/**
+data/index/**
+!data/**/.gitkeep
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/

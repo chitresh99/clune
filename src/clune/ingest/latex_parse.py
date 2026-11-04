@@ -26,7 +26,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-PARSER_VERSION = "3"
+PARSER_VERSION = "4"
 
 MAX_INPUT_DEPTH = 20
 MAX_TOTAL_CHARS = 20_000_000
@@ -155,6 +155,7 @@ class Equation(BaseModel):
     in_appendix: bool
     context_before: str
     context_after: str
+    offset: int  # start in the flattened source; total document order
     loc: SourceLoc
 
 
@@ -189,6 +190,7 @@ class Figure(BaseModel):
     section_number: str | None
     section_title: str | None
     in_appendix: bool
+    offset: int  # start in the flattened source; total document order
     loc: SourceLoc
 
 
@@ -206,15 +208,18 @@ class Table(BaseModel):
     section_number: str | None
     section_title: str | None
     in_appendix: bool
+    offset: int  # start in the flattened source; total document order
     loc: SourceLoc
 
 
 class Section(BaseModel):
+    id: str  # "sec-001", document order
     number: str | None
     title: str
     level: int
     in_appendix: bool
     text: str
+    offset: int
     loc: SourceLoc
 
 
@@ -794,8 +799,11 @@ class Heading:
     in_appendix: bool
 
 
+_APPENDIX_START = re.compile(r"\\appendix(?![a-zA-Z@])|\\begin\s*\{appendi(?:x|ces)\}")
+# \appendix, or the appendix package's \begin{appendix} / \begin{appendices} (IPO)
 _HEADING = re.compile(
     r"\\(section|subsection|subsubsection|appendix)(?![a-zA-Z@])(\*?)"
+    r"|\\begin\s*\{(appendix|appendices)\}"
 )
 
 
@@ -806,7 +814,7 @@ def scan_headings(s: str, lo: int, hi: int) -> list[Heading]:
     for m in _HEADING.finditer(s, lo, hi):
         if _escaped(s, m.start()):
             continue
-        cmd, star = m.group(1), m.group(2)
+        cmd, star = m.group(1) or "appendix", m.group(2) or ""
         if cmd == "appendix":
             appendix = True
             counters = [0, 0, 0]
@@ -943,8 +951,7 @@ class Ctx:
         }
 
     def _appendix_before(self, off: int) -> bool:
-        k = self.s.rfind("\\appendix", self.body_lo, off)
-        return k >= 0
+        return bool(_APPENDIX_START.search(self.s, self.body_lo, off))
 
     def expand(self, text: str, off: int) -> str:
         return _clean_expanded(
@@ -1330,6 +1337,7 @@ def extract_equations(ctx: "Ctx", envs: list[Env]) -> list[Equation]:
                 numbers=nums,
                 context_before=_context_before(ctx, d.start),
                 context_after=_context_after(ctx, d.end),
+                offset=d.start,
                 loc=ctx.flat.loc(d.start, d.end),
                 **ctx.section_fields(d.start),  # type: ignore[arg-type]
             )
@@ -1619,6 +1627,7 @@ def extract_floats(ctx: Ctx, envs: list[Env]) -> tuple[list[Figure], list[Table]
             "caption_expanded": ctx.expand(text, c.env.start)
             if text is not None
             else None,
+            "offset": c.lo if split else c.env.start,
             "loc": ctx.flat.loc(c.lo, c.hi)
             if split
             else ctx.flat.loc(c.env.start, c.env.end),
@@ -1663,6 +1672,8 @@ def extract_sections(ctx: Ctx) -> list[Section]:
         hi = ctx.headings[k + 1].offset if k + 1 < len(ctx.headings) else ctx.body_hi
         out.append(
             Section(
+                id=f"sec-{k + 1:03d}",
+                offset=h.offset,
                 number=h.number,
                 title=h.title,
                 level=h.level,

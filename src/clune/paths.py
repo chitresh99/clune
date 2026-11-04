@@ -34,3 +34,7 @@ def download_log() -> Path:
 
 def parsed_dir() -> Path:
     return data_dir() / "parsed"
+
+
+def located_dir() -> Path:
+    return data_dir() / "located"

@@ -601,3 +601,14 @@ def test_uncaptioned_longtable_still_consumes_a_table_number(paper) -> None:
         (None, None),
         ("B", "3"),
     ]
+
+
+def test_appendix_environment_form(paper) -> None:
+    p = paper(
+        "\\section{Intro}$$a$$\n\\begin{appendix}\n\\section{Proofs}\\subsection{Lemma}$$b$$\n\\end{appendix}"
+    )
+    assert [s.number for s in p.sections] == ["1", "A", "A.1"]
+    assert [(e.section_number, e.in_appendix) for e in p.equations] == [
+        ("1", False),
+        ("A.1", True),
+    ]

@@ -1,9 +1,11 @@
 import json
+from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
 
 import typer
 
 if TYPE_CHECKING:
+    from clune.ingest.download import LogRecord
     from clune.ingest.latex_parse import ParsedPaper
 
 app = typer.Typer(help="clune: multimodal RAG over arXiv", no_args_is_help=True)
@@ -125,6 +127,124 @@ def _parse_summary(p: "ParsedPaper") -> str:
         f"eq={len(p.equations):<4} fig={len(p.figures):<3} tab={len(p.tables):<3} "
         f"sec={len(p.sections):<3} macros={len(p.macros):<4} warnings={sum(counts.values()):<3} {warn}"
     )
+
+
+def _parsed_papers(ids: list[str] | None) -> list[tuple[str, "LogRecord", Path]]:
+    """Latest ok download record and parsed JSON path for each requested paper."""
+    from clune import paths
+    from clune.ingest.download import latest_by_id, read_log
+
+    records = latest_by_id(read_log(paths.download_log()))
+    if ids:
+        unknown = set(ids) - set(records)
+        if unknown:
+            raise typer.BadParameter(f"not in download log: {sorted(unknown)}")
+        records = {k: v for k, v in records.items() if k in ids}
+    out = []
+    for arxiv_id, rec in sorted(records.items()):
+        parsed = paths.parsed_dir() / f"{arxiv_id.replace('/', '_')}.json"
+        if rec.status != "ok" or rec.pdf is None:
+            typer.echo(f"{arxiv_id:<12} skipped   ({rec.status})")
+        elif not parsed.exists():
+            typer.echo(f"{arxiv_id:<12} skipped   (no parsed JSON; run clune parse)")
+        else:
+            out.append((arxiv_id, rec, parsed))
+    return out
+
+
+@app.command()
+def locate(
+    ids: Annotated[list[str] | None, typer.Option("--id", help="Only these arXiv ids.")] = None,
+    force: Annotated[bool, typer.Option(help="Re-locate even if cached.")] = False,
+    lowest: Annotated[
+        int, typer.Option(help="Also list the N lowest-confidence objects with candidates.")
+    ] = 0,
+) -> None:
+    """Map parsed equations, floats and sections to PDF pages: data/located/{id}.json."""
+    from clune import paths
+    from clune.ingest.latex_parse import ParsedPaper
+    from clune.ingest.locate import (
+        HIGH_CONFIDENCE,
+        LOCATOR_VERSION,
+        LocatedPaper,
+        locate_paper,
+    )
+
+    out_dir = paths.located_dir()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    low: list[tuple[float, str, str, object]] = []
+    for arxiv_id, rec, parsed_path in _parsed_papers(ids):
+        parsed = ParsedPaper.model_validate_json(parsed_path.read_text())
+        if parsed.source_kind == "pdf_only":
+            typer.echo(f"{arxiv_id:<12} skipped   (pdf_only)")
+            continue
+        assert rec.pdf is not None
+        out = out_dir / parsed_path.name
+        key = (LOCATOR_VERSION, parsed.parser_version, parsed.source_sha256, rec.pdf.sha256)
+        located = None
+        if out.exists() and not force:
+            raw = json.loads(out.read_text())
+            names = ("locator_version", "parser_version", "source_sha256", "pdf_sha256")
+            if tuple(raw.get(k) for k in names) == key:
+                located, status = LocatedPaper.model_validate(raw), "cached"
+        if located is None:
+            located = locate_paper(parsed, paths.data_dir() / rec.pdf.path, rec.pdf.sha256)
+            tmp = out.with_suffix(".json.tmp")
+            tmp.write_text(located.model_dump_json(indent=1))
+            tmp.replace(out)
+            status = "located"
+        st = located.stats
+        kinds = " ".join(
+            f"{k[:3]}={a}/{b}" for k, (a, b) in sorted(st.by_kind.items())
+        )
+        typer.echo(
+            f"{arxiv_id:<12} {status:<9} high={st.high_confidence}/{st.n_objects} "
+            f"({st.high_confidence / max(1, st.n_objects):.0%})  {kinds}  "
+            f"unlocated={st.unlocated} order_violations={st.order_violations}"
+        )
+        low += [(o.confidence, arxiv_id, oid, o) for oid, o in located.objects.items()]
+    if lowest:
+        typer.echo(f"\nLowest-confidence objects (high = conf >= {HIGH_CONFIDENCE}):")
+        for conf, arxiv_id, oid, o in sorted(low, key=lambda t: t[0])[:lowest]:
+            cands = ", ".join(f"p{c.page}:{c.score:.2f}" for c in o.candidates) or "-"  # type: ignore[attr-defined]
+            typer.echo(
+                f"  {conf:5.3f} {arxiv_id} {oid:<9} {o.label[:44]:<44} "  # type: ignore[attr-defined]
+                f"p={o.page} {o.method:<14} candidates: {cands}"  # type: ignore[attr-defined]
+            )
+
+
+@app.command()
+def check(
+    ids: Annotated[list[str] | None, typer.Option("--id", help="Only these arXiv ids.")] = None,
+) -> None:
+    """Cross-check parsed printed equation/figure/table numbers against the PDF."""
+    from clune import paths
+    from clune.ingest.check import check_paper
+    from clune.ingest.latex_parse import ParsedPaper
+    from clune.ingest.locate import load_pdf
+
+    failed = 0
+    for arxiv_id, rec, parsed_path in _parsed_papers(ids):
+        parsed = ParsedPaper.model_validate_json(parsed_path.read_text())
+        if parsed.source_kind == "pdf_only":
+            typer.echo(f"{arxiv_id:<12} skipped (pdf_only)")
+            continue
+        assert rec.pdf is not None
+        r = check_paper(parsed, load_pdf(paths.data_dir() / rec.pdf.path))
+        failed += not r.ok
+
+        def fmt(xs: list[str]) -> str:
+            return ",".join(xs[:8]) + ("..." if len(xs) > 8 else "") if xs else "-"
+
+        typer.echo(
+            f"{arxiv_id:<12} {'ok  ' if r.ok else 'FAIL'} eq_numbers={r.n_eq_numbers:<3} "
+            f"missing={fmt(r.eq_missing)}  fig only_parsed={fmt(r.figures_only_parsed)} "
+            f"only_pdf={fmt(r.figures_only_pdf)}  tab only_parsed={fmt(r.tables_only_parsed)} "
+            f"only_pdf={fmt(r.tables_only_pdf)}  extra_pdf_eq_numbers={fmt(r.eq_extra)}"
+        )
+    if failed:
+        typer.echo(f"\n{failed} paper(s) disagree with their PDF", err=True)
+        raise typer.Exit(1)
 
 
 @app.command()

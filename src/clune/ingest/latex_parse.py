@@ -22,10 +22,11 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel
 
-PARSER_VERSION = "2"
+PARSER_VERSION = "3"
 
 MAX_INPUT_DEPTH = 20
 MAX_TOTAL_CHARS = 20_000_000
@@ -54,7 +55,16 @@ FIGURE_ENVS = {
     "SCfigure",
     "SCfigure*",
 }
-TABLE_ENVS = {"table", "table*", "wraptable", "wraptable*", "SCtable", "SCtable*"}
+TABLE_ENVS = {
+    "table",
+    "table*",
+    "wraptable",
+    "wraptable*",
+    "SCtable",
+    "SCtable*",
+    "longtable",
+    "longtable*",
+}
 SUBFIGURE_ENVS = {"subfigure", "subfigure*"}
 VERBATIM_ENVS = {"verbatim", "verbatim*", "lstlisting", "minted", "Verbatim"}
 GRAPHIC_EXTS = ("", ".pdf", ".png", ".jpg", ".jpeg", ".eps", ".PDF", ".PNG", ".JPG")
@@ -115,14 +125,31 @@ class Macro(BaseModel):
     right: str | None = None
 
 
+NumberSource = Literal["auto", "subequations", "tag"]
+
+
+class EqNumber(BaseModel):
+    """One printed equation number. Multi-row environments (align, gather,
+    eqnarray) can print several; row is the 0-based row index."""
+
+    number: str
+    source: NumberSource
+    label: str | None
+    row: int
+
+
 class Equation(BaseModel):
     id: str
     env: str
     labels: list[str]
-    latex_raw: str
-    latex_expanded: str
-    n_numbered: int
-    tags: list[str]
+    latex_raw: str  # body as written, minus \label, \nonumber, \notag
+    latex_expanded: str  # macros expanded, also minus \tag, whitespace collapsed
+    # Summary of `numbers`: the single number, or "a, b, ..." for multi-row envs.
+    number: str | None
+    # "none" when unnumbered, "mixed" when rows disagree.
+    number_source: NumberSource | Literal["none", "mixed"]
+    numbers: list[EqNumber]
+    katex_ok: bool | None = None  # filled by a later KaTeX render check
     section_number: str | None
     section_title: str | None
     in_appendix: bool
@@ -143,9 +170,16 @@ class SubFigure(BaseModel):
     graphics: list[Graphic]
 
 
+KindSource = Literal["env", "label"]
+
+
 class Figure(BaseModel):
     id: str
     env: str
+    kind_source: KindSource  # "label" when a fig: label overrode a table env
+    # What the PDF prints ("Figure 14"): env/\captionof based, independent of kind.
+    printed_kind: Literal["figure", "table"] | None
+    number: str | None
     labels: list[str]
     caption: str | None
     caption_expanded: str | None
@@ -161,6 +195,10 @@ class Figure(BaseModel):
 class Table(BaseModel):
     id: str
     env: str
+    kind_source: KindSource  # "label" when a tab: label overrode a figure env
+    # What the PDF prints ("Figure 14"): env/\captionof based, independent of kind.
+    printed_kind: Literal["figure", "table"] | None
+    number: str | None
     labels: list[str]
     caption: str | None
     caption_expanded: str | None
@@ -185,6 +223,8 @@ class ParsedPaper(BaseModel):
     version: str
     parser_version: str = PARSER_VERSION
     source_sha256: str | None = None
+    # "pdf_only": the e-print just wraps a PDF (\includepdf), nothing to extract.
+    source_kind: Literal["latex", "pdf_only"] = "latex"
     main_tex: str
     files: list[str]
     abstract: str | None
@@ -863,21 +903,6 @@ def _top_level_rows(body: str) -> list[str]:
     return rows
 
 
-def count_numbered(env: str, body: str) -> int:
-    if env.endswith("*") or env in ("displaymath", "\\[", "$$"):
-        return 0
-    if env in ("equation", "multline"):
-        return (
-            0 if (_NONUM.search(body) or _TAG.search(body)) and env == "equation" else 1
-        )
-    n = 0
-    for row in _top_level_rows(body):
-        if not row.strip() or _NONUM.search(row):
-            continue
-        n += 1
-    return n
-
-
 def _caption_at(s: str, m: re.Match[str]) -> tuple[str, int] | None:
     i = m.end()
     if m.group(1) == "captionof":
@@ -1029,60 +1054,322 @@ def _display_delims(s: str, lo: int, hi: int) -> list[tuple[str, int, int, int, 
     return out
 
 
-def extract_equations(ctx: Ctx, envs: list[Env]) -> list[Equation]:
+SINGLE_ROW_ENVS = {
+    "equation",
+    "equation*",
+    "multline",
+    "multline*",
+    "displaymath",
+    "\\[",
+    "$$",
+}
+UNNUMBERED_ENVS = {"displaymath", "\\[", "$$"}
+
+_NUMBERWITHIN = re.compile(
+    r"\\(?:numberwithin|counterwithin\*?)\s*\{equation\}\s*\{(section|subsection)\}"
+    r"|\\@addtoreset\s*\{equation\}\s*\{(section|subsection)\}"
+)
+_COUNTERWITHOUT = re.compile(r"\\counterwithout\*?\s*\{equation\}")
+_SETCOUNTER = re.compile(
+    r"\\(setcounter|addtocounter)\s*\{equation\}\s*\{\s*(-?\d+)\s*\}"
+)
+_STEPCOUNTER = re.compile(r"\\(?:stepcounter|refstepcounter)\s*\{equation\}")
+_THEEQUATION = re.compile(
+    r"\\(?:renewcommand\*?|def)\s*(?:\{\s*\\theequation\s*\}|\\theequation(?![a-zA-Z@]))"
+)
+
+
+def _alph(k: int, upper: bool = False) -> str:
+    if not 1 <= k <= 26:
+        return str(k)
+    return chr((ord("A") if upper else ord("a")) + k - 1)
+
+
+def _roman(k: int) -> str:
+    out = ""
+    for v, r in (
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ):
+        while k >= v:
+            out += r
+            k -= v
+    return out
+
+
+@dataclass
+class Display:
+    env: str
+    start: int
+    body_start: int
+    body_end: int
+    end: int
+    emit: bool  # False inside floats/tabular/algorithm: counted, not extracted
+
+
+@dataclass
+class _EqCounter:
+    """LaTeX's equation counter and \\theequation, replayed in document order."""
+
+    sink: WarningSink
+    flat: Flattened
+    n: int = 0
+    within: str | None = None  # "section" | "subsection" via \numberwithin
+    template: str | None = None  # body of a user \renewcommand{\theequation}
+    template_at: int = 0
+    sec: int = 0
+    sec_label: str = "0"
+    subsec_label: str = "0.0"
+    sub_parent: str | None = None  # inside subequations
+    sub_letter: int = 0
+    warned: bool = False
+
+    def heading(self, h: Heading) -> None:
+        assert h.number is not None
+        if h.level == 1:
+            self.sec_label = h.number
+            head = h.number.split(".")[0]
+            self.sec = int(head) if head.isdigit() else ord(head[0]) - ord("A") + 1
+            self.subsec_label = f"{h.number}.0"
+            if self.within in ("section", "subsection"):
+                self.n = 0
+        elif h.level == 2:
+            self.subsec_label = h.number
+            if self.within == "subsection":
+                self.n = 0
+
+    def format(self, n: int) -> str:
+        if self.template is not None:
+            reps = [
+                (r"\\arabic\s*\{equation\}|\\@arabic\s*\\c@equation", str(n)),
+                (r"\\alph\s*\{equation\}", _alph(n)),
+                (r"\\Alph\s*\{equation\}", _alph(n, upper=True)),
+                (r"\\roman\s*\{equation\}", _roman(n)),
+                (r"\\thesubsection(?![a-zA-Z@])", self.subsec_label),
+                (r"\\thesection(?![a-zA-Z@])", self.sec_label),
+                (r"\\arabic\s*\{section\}", str(self.sec)),
+                (r"\\Alph\s*\{section\}", _alph(self.sec, upper=True)),
+            ]
+            t = self.template
+            for pat, val in reps:
+                t = re.sub(pat, lambda _m, v=val: v, t)
+            t = t.replace("{", "").replace("}", "").strip()
+            if "\\" not in t:
+                return t
+            if not self.warned:
+                self.warned = True
+                self.sink.add(
+                    "theequation_unsupported",
+                    f"cannot evaluate \\theequation = {self.template!r}; using default",
+                    *self.flat.origin(self.template_at),
+                )
+        prefix = {"section": self.sec_label, "subsection": self.subsec_label}.get(
+            self.within or ""
+        )
+        return f"{prefix}.{n}" if prefix else str(n)
+
+    def next_auto(self) -> tuple[str, NumberSource]:
+        if self.sub_parent is not None:
+            self.sub_letter += 1
+            return self.sub_parent + _alph(self.sub_letter), "subequations"
+        self.n += 1
+        return self.format(self.n), "auto"
+
+
+def number_displays(
+    ctx: "Ctx", displays: list[Display], envs: list[Env]
+) -> dict[int, list[EqNumber]]:
+    """Compute printed equation numbers for every display, keyed by its start.
+
+    Follows LaTeX/amsmath: one number per row of multi-row envs, \\nonumber and
+    \\notag suppress, \\tag overrides without stepping the counter, starred envs
+    are unnumbered, subequations number as 3a, 3b, \\numberwithin resets per
+    section (so appendix equations become A.1), and \\setcounter / \\theequation
+    redefinitions are honoured in document order.
+    """
     s = ctx.s
-    found: list[tuple[str, int, int, int, int]] = []
+    events: list[tuple[int, int, str, object]] = []
+    for m in _NUMBERWITHIN.finditer(s, 0, ctx.body_hi):
+        events.append((m.start(), 0, "within", m.group(1) or m.group(2)))
+    for m in _COUNTERWITHOUT.finditer(s, 0, ctx.body_hi):
+        events.append((m.start(), 0, "within", None))
+    for m in _THEEQUATION.finditer(s, 0, ctx.body_hi):
+        g = read_group(s, m.end())
+        if g:
+            events.append((m.start(), 0, "template", (g[0], m.start())))
+    for m in _SETCOUNTER.finditer(s, ctx.body_lo, ctx.body_hi):
+        events.append((m.start(), 0, m.group(1), int(m.group(2))))
+    for m in _STEPCOUNTER.finditer(s, ctx.body_lo, ctx.body_hi):
+        events.append((m.start(), 0, "addtocounter", 1))
+    for h in ctx.headings:
+        if h.number is not None:
+            events.append((h.offset, 0, "heading", h))
+    for e in envs:
+        if e.name == "subequations":
+            events.append((e.start, 0, "sub_begin", None))
+            events.append((e.body_end, 0, "sub_end", None))
+    for d in displays:
+        events.append((d.start, 1, "display", d))
+    events.sort(key=lambda t: (t[0], t[1]))
+
+    c = _EqCounter(ctx.sink, ctx.flat)
+    out: dict[int, list[EqNumber]] = {}
+    for _, _, kind, val in events:
+        if kind == "within":
+            c.within = val  # type: ignore[assignment]
+        elif kind == "template":
+            c.template, c.template_at = val  # type: ignore[misc]
+        elif kind == "setcounter":
+            c.n = val  # type: ignore[assignment]
+        elif kind == "addtocounter":
+            c.n += val  # type: ignore[operator]
+        elif kind == "heading":
+            c.heading(val)  # type: ignore[arg-type]
+        elif kind == "sub_begin":
+            c.n += 1
+            c.sub_parent, c.sub_letter = c.format(c.n), 0
+        elif kind == "sub_end":
+            c.sub_parent = None
+        else:
+            d: Display = val  # type: ignore[assignment]
+            out[d.start] = _number_rows(c, d, s[d.body_start : d.body_end])
+    return out
+
+
+def _number_rows(c: _EqCounter, d: Display, body: str) -> list[EqNumber]:
+    if d.env in SINGLE_ROW_ENVS:
+        rows = [body]
+    else:
+        rows = _top_level_rows(body)
+        # A \\ after the last row does not start a new numbered row in amsmath.
+        if len(rows) > 1 and not _strip_markup(rows[-1]).strip():
+            rows = rows[:-1]
+    starred = d.env.endswith("*") or d.env in UNNUMBERED_ENVS
+    nums: list[EqNumber] = []
+    for r, row in enumerate(rows):
+        labels = _LABEL.findall(row)
+        label = labels[0] if labels else None
+        tags = _tags(row)
+        if tags:
+            nums.append(
+                EqNumber(number=tags[0].strip(), source="tag", label=label, row=r)
+            )
+            continue
+        if starred or _NONUM.search(row):
+            continue
+        number, source = c.next_auto()
+        nums.append(EqNumber(number=number, source=source, label=label, row=r))
+    return nums
+
+
+def _strip_markup(s: str) -> str:
+    """Drop \\label, \\nonumber and \\notag (labels live in their own field)."""
+    return _NONUM.sub("", _LABEL.sub("", s))
+
+
+def collect_displays(ctx: "Ctx", envs: list[Env]) -> list[Display]:
+    no_emit = FIGURE_ENVS | TABLE_ENVS | {"tabular", "algorithm", "algorithmic"}
+    out: list[Display] = []
     blocked: list[tuple[int, int]] = []
-    skip_parents = (
-        MATH_ENVS
-        | FIGURE_ENVS
-        | TABLE_ENVS
-        | VERBATIM_ENVS
-        | {"tabular", "algorithm", "algorithmic"}
-    )
     for e in envs:
         if e.name in MATH_ENVS:
             blocked.append((e.start, e.end))
-            if not e.inside(skip_parents):
-                found.append((e.name, e.start, e.body_start, e.body_end, e.end))
+            if not e.inside(MATH_ENVS):
+                out.append(
+                    Display(
+                        e.name,
+                        e.start,
+                        e.body_start,
+                        e.body_end,
+                        e.end,
+                        emit=not e.inside(no_emit),
+                    )
+                )
         elif e.name in FIGURE_ENVS | TABLE_ENVS | VERBATIM_ENVS:
             blocked.append((e.start, e.end))
-    for d in _display_delims(s, ctx.body_lo, ctx.body_hi):
-        if not any(a <= d[1] < b for a, b in blocked):
-            found.append(d)
-    found.sort(key=lambda t: t[1])
+    for env, a, bs, be, b in _display_delims(ctx.s, ctx.body_lo, ctx.body_hi):
+        if not any(x <= a < y for x, y in blocked):
+            out.append(Display(env, a, bs, be, b, emit=True))
+    out.sort(key=lambda d: d.start)
+    return out
 
-    eqs = []
-    for n, (env, start, bs, be, end) in enumerate(found, start=1):
-        body = s[bs:be]
+
+def extract_equations(ctx: "Ctx", envs: list[Env]) -> list[Equation]:
+    s = ctx.s
+    displays = collect_displays(ctx, envs)
+    numbering = number_displays(ctx, displays, envs)
+    eqs: list[Equation] = []
+    for d in displays:
+        if not d.emit:
+            continue
+        body = s[d.body_start : d.body_end]
+        nums = numbering.get(d.start, [])
+        sources = {x.source for x in nums}
         eqs.append(
             Equation(
-                id=f"eq-{n:04d}",
-                env=env,
+                id=f"eq-{len(eqs) + 1:04d}",
+                env=d.env,
                 labels=_LABEL.findall(body),
-                latex_raw=body.strip("\n"),
-                latex_expanded=ctx.expand(body, bs),
-                n_numbered=count_numbered(env, body),
-                tags=_tags(body),
-                context_before=_context_before(ctx, start),
-                context_after=_context_after(ctx, end),
-                loc=ctx.flat.loc(start, end),
-                **ctx.section_fields(start),  # type: ignore[arg-type]
+                latex_raw=_strip_markup(body).strip(),
+                latex_expanded=ctx.expand(body, d.body_start),
+                number=", ".join(x.number for x in nums) or None,
+                number_source="none"
+                if not nums
+                else (nums[0].source if len(sources) == 1 else "mixed"),
+                numbers=nums,
+                context_before=_context_before(ctx, d.start),
+                context_after=_context_after(ctx, d.end),
+                loc=ctx.flat.loc(d.start, d.end),
+                **ctx.section_fields(d.start),  # type: ignore[arg-type]
             )
         )
     return eqs
 
 
+@dataclass
+class _Caption:
+    text: str  # caption text with \label removed
+    start: int
+    end: int
+    star: bool  # \caption* is unnumbered
+    captype: Literal["figure", "table"] | None  # from \captionof{type}
+
+
 def _captions(
     ctx: Ctx, lo: int, hi: int, exclude: list[tuple[int, int]]
-) -> list[tuple[str, int, int]]:
+) -> list[_Caption]:
     out = []
     for m in _CAPTION.finditer(ctx.s, lo, hi):
         if any(a <= m.start() < b for a, b in exclude):
             continue
         g = _caption_at(ctx.s, m)
-        if g:
-            out.append((g[0], m.start(), g[1]))
+        if not g:
+            continue
+        captype = None
+        if m.group(1) == "captionof":
+            t = read_group(ctx.s, m.end())
+            name = t[0].strip() if t else ""
+            captype = name if name in ("figure", "table") else None
+        out.append(
+            _Caption(
+                _LABEL.sub("", g[0]).strip(),
+                m.start(),
+                g[1],
+                m.group(0).endswith("*"),
+                captype,
+            )
+        )
     return out
 
 
@@ -1103,7 +1390,7 @@ def _subfigures(
     for e in children:
         if e.name in SUBFIGURE_ENVS:
             caps = _captions(ctx, e.body_start, e.body_end, [])
-            cap = caps[0][0] if caps else None
+            cap = caps[0].text if caps else None
             labels = _labels(s, e.body_start, e.body_end, [])
             subs.append(
                 (
@@ -1151,14 +1438,97 @@ def _subfigures(
             )
         )
         spans.append((m.start(), cend))
-    subs.sort(key=lambda t: t[0])
-    return [x for _, x in subs], spans
+    order = sorted(range(len(subs)), key=lambda k: subs[k][0])
+    return [subs[k][1] for k in order], [spans[k] for k in order]
+
+
+_FIG_LABEL = re.compile(r"^(?:fig|figure)s?[:_.\-]", re.IGNORECASE)
+_TAB_LABEL = re.compile(r"^(?:tab|table|tbl)s?[:_.\-]", re.IGNORECASE)
+
+
+@dataclass
+class _Float:
+    env: Env
+    lo: int  # region holding this float's content (env body, or one box of it)
+    hi: int
+    caption: _Caption | None
+    subs: list[SubFigure]
+    sub_spans: list[tuple[int, int]]
+    has_tikz: bool
+
+
+def _float_kind(
+    env_name: str, captype: str | None, labels: list[str]
+) -> tuple[str, KindSource]:
+    """Env (or \\captionof type) decides, unless the float's own labels
+    unanimously say otherwise."""
+    env_kind = captype or ("table" if env_name in TABLE_ENVS else "figure")
+    is_fig = any(_FIG_LABEL.match(x) for x in labels)
+    is_tab = any(_TAB_LABEL.match(x) for x in labels)
+    if is_fig != is_tab:
+        label_kind = "figure" if is_fig else "table"
+        if label_kind != env_kind:
+            return label_kind, "label"
+    return env_kind, "env"
+
+
+_PARBOX = re.compile(r"\\parbox(?![a-zA-Z@])")
+
+
+def _boxes(s: str, e: Env, children: list[Env]) -> list[tuple[int, int]]:
+    """Outermost minipage / \\parbox content spans inside a float."""
+    spans = [(c.body_start, c.body_end) for c in children if c.name == "minipage"]
+    for m in _PARBOX.finditer(s, e.body_start, e.body_end):
+        i = m.end()
+        while (opt := read_optional(s, i)) is not None:
+            i = opt[1]
+        width = read_group(s, i)
+        content = read_group(s, width[1]) if width else None
+        if width and content:
+            spans.append((content[1] - 1 - len(content[0]), content[1] - 1))
+    return [
+        a
+        for a in spans
+        if not any(b != a and b[0] <= a[0] and a[1] <= b[1] for b in spans)
+    ]
+
+
+def _split_regions(
+    ctx: Ctx, e: Env, caps: list[_Caption], boxes: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """One content region per caption for floats that hold several captions."""
+    owners = [next((b for b in boxes if b[0] <= c.start < b[1]), None) for c in caps]
+    if all(owners) and len(set(owners)) == len(caps):
+        return owners  # type: ignore[return-value]
+    ctx.sink.add(
+        "multiple_captions",
+        f"{len(caps)} captions in one {e.name} outside separate boxes; split by position",
+        *ctx.flat.origin(e.start),
+    )
+    n = len(caps)
+    if e.name in TABLE_ENVS:  # captions usually sit above their content
+        cuts = [c.start for c in caps[1:]]
+    else:  # captions usually sit below their content
+        cuts = []
+        for c in caps[:-1]:
+            k = c.end  # keep a \label that directly follows the caption
+            while m := re.compile(r"\s*\\label\s*\{[^}]*\}").match(ctx.s, k):
+                k = m.end()
+            cuts.append(k)
+    bounds = [e.body_start, *cuts, e.body_end]
+    return [(bounds[k], bounds[k + 1]) for k in range(n)]
+
+
+_FLOAT_COUNTER = re.compile(
+    r"\\(setcounter|addtocounter)\s*\{(figure|table)\}\s*\{\s*(-?\d+)\s*\}"
+)
+_FLOAT_RENUMBER = re.compile(
+    r"\\(?:renewcommand\*?\s*\{?\s*\\the(?:figure|table)|numberwithin\s*\{(?:figure|table)\})"
+)
 
 
 def extract_floats(ctx: Ctx, envs: list[Env]) -> tuple[list[Figure], list[Table]]:
     s = ctx.s
-    figures: list[Figure] = []
-    tables: list[Table] = []
     children_of: dict[int, list[Env]] = {}
     for e in envs:
         p = e.parent
@@ -1166,118 +1536,125 @@ def extract_floats(ctx: Ctx, envs: list[Env]) -> tuple[list[Figure], list[Table]
             children_of.setdefault(id(p), []).append(e)
             p = p.parent
 
+    cands: list[_Float] = []
     for e in envs:
         if e.name not in FIGURE_ENVS | TABLE_ENVS or e.inside(FIGURE_ENVS | TABLE_ENVS):
             continue
         children = children_of.get(id(e), [])
-        if e.name in TABLE_ENVS:
-            caps = _captions(ctx, e.body_start, e.body_end, [])
-            cap = caps[0][0] if caps else None
-            if cap is None:
+        subs, sub_spans = _subfigures(ctx, e, children)
+        caps = _captions(ctx, e.body_start, e.body_end, sub_spans)
+        has_tikz = any(c.name == "tikzpicture" for c in children)
+        if len(caps) <= 1:
+            cap = caps[0] if caps else None
+            cands.append(
+                _Float(e, e.body_start, e.body_end, cap, subs, sub_spans, has_tikz)
+            )
+            continue
+        for (lo, hi), cap in zip(
+            _split_regions(ctx, e, caps, _boxes(s, e, children)), caps, strict=True
+        ):
+            own = [k for k, sp in enumerate(sub_spans) if lo <= sp[0] < hi]
+            cands.append(
+                _Float(
+                    e,
+                    lo,
+                    hi,
+                    cap,
+                    [subs[k] for k in own],
+                    [sub_spans[k] for k in own],
+                    has_tikz,
+                )
+            )
+
+    # Printed numbers follow LaTeX's figure/table counters, i.e. the environment
+    # (or \captionof type), not the label: a tab: label inside a figure env still
+    # prints as "Figure N". \caption* is unnumbered.
+    if m := _FLOAT_RENUMBER.search(s, 0, ctx.body_hi):
+        ctx.sink.add(
+            "float_numbering_custom",
+            "\\thefigure/\\thetable or \\numberwithin changed; printed float numbers may be off",
+            *ctx.flat.origin(m.start()),
+        )
+    counter_events = [
+        (m.start(), m.group(1), m.group(2), int(m.group(3)))
+        for m in _FLOAT_COUNTER.finditer(s, ctx.body_lo, ctx.body_hi)
+    ]
+    counters = {"figure": 0, "table": 0}
+
+    figures: list[Figure] = []
+    tables: list[Table] = []
+    for c in cands:
+        at = c.caption.start if c.caption else c.lo
+        while counter_events and counter_events[0][0] < at:
+            _, op, which, val = counter_events.pop(0)
+            counters[which] = val if op == "setcounter" else counters[which] + val
+        printed_kind: Literal["figure", "table"] | None = None
+        number: str | None = None
+        if c.env.name.startswith("longtable"):
+            # longtable steps the table counter even when it has no \caption,
+            # so an uncaptioned longtable silently uses up a table number.
+            counters["table"] += 1
+            if c.caption is not None and not c.caption.star:
+                printed_kind, number = "table", str(counters["table"])
+        elif c.caption is not None and not c.caption.star:
+            printed_kind = c.caption.captype or (
+                "table" if c.env.name in TABLE_ENVS else "figure"
+            )
+            counters[printed_kind] += 1
+            number = str(counters[printed_kind])
+
+        labels = _labels(s, c.lo, c.hi, c.sub_spans)
+        kind, kind_source = _float_kind(
+            c.env.name, c.caption.captype if c.caption else None, labels
+        )
+        split = (c.lo, c.hi) != (c.env.body_start, c.env.body_end)
+        text = c.caption.text if c.caption else None
+        common = {
+            "env": c.env.name,
+            "kind_source": kind_source,
+            "printed_kind": printed_kind,
+            "number": number,
+            "labels": labels,
+            "caption": text,
+            "caption_expanded": ctx.expand(text, c.env.start)
+            if text is not None
+            else None,
+            "loc": ctx.flat.loc(c.lo, c.hi)
+            if split
+            else ctx.flat.loc(c.env.start, c.env.end),
+            **ctx.section_fields(c.env.start),
+        }
+        if kind == "table":
+            if c.caption is None:
                 ctx.sink.add(
                     "table_no_caption",
-                    "table without \\caption",
-                    *ctx.flat.origin(e.start),
+                    f"{c.env.name} without \\caption",
+                    *ctx.flat.origin(c.env.start),
                 )
             tables.append(
                 Table(
                     id=f"tab-{len(tables) + 1:03d}",
-                    env=e.name,
-                    labels=_labels(s, e.body_start, e.body_end, []),
-                    caption=cap,
-                    caption_expanded=ctx.expand(cap, e.start)
-                    if cap is not None
-                    else None,
-                    latex_raw=s[e.body_start : e.body_end].strip(),
-                    loc=ctx.flat.loc(e.start, e.end),
-                    **ctx.section_fields(e.start),  # type: ignore[arg-type]
+                    latex_raw=_strip_markup(s[c.lo : c.hi]).strip(),
+                    **common,  # type: ignore[arg-type]
                 )
             )
-            continue
-
-        subs, sub_spans = _subfigures(ctx, e, children)
-        caps = _captions(ctx, e.body_start, e.body_end, sub_spans)
-        has_tikz = any(c.name == "tikzpicture" for c in children)
-
-        # Side-by-side figures: several captions, each in its own minipage.
-        minis = [
-            c for c in children if c.name == "minipage" and not c.inside({"minipage"})
-        ]
-        if (
-            len(caps) > 1
-            and len(minis) == len(caps)
-            and all(
-                any(mp.body_start <= c[1] < mp.body_end for mp in minis) for c in caps
-            )
-        ):
-            for mp, cap in zip(minis, caps, strict=True):
-                figures.append(
-                    _figure(
-                        ctx,
-                        e,
-                        cap[0],
-                        mp.body_start,
-                        mp.body_end,
-                        [],
-                        [],
-                        has_tikz,
-                        len(figures),
-                    )
+        else:
+            if c.caption is None and not c.subs:
+                ctx.sink.add(
+                    "figure_no_caption",
+                    f"{c.env.name} without \\caption",
+                    *ctx.flat.origin(c.env.start),
                 )
-            continue
-        if len(caps) > 1:
-            ctx.sink.add(
-                "multiple_captions",
-                f"{len(caps)} captions in one {e.name}; using the last",
-                *ctx.flat.origin(e.start),
+            figures.append(
+                Figure(
+                    id=f"fig-{len(figures) + 1:03d}",
+                    graphics=ctx.graphics(c.lo, c.hi, c.sub_spans),
+                    subfigures=c.subs,
+                    has_tikz=c.has_tikz,
+                    **common,  # type: ignore[arg-type]
+                )
             )
-        cap = caps[-1][0] if caps else None
-        figures.append(
-            _figure(
-                ctx,
-                e,
-                cap,
-                e.body_start,
-                e.body_end,
-                subs,
-                sub_spans,
-                has_tikz,
-                len(figures),
-            )
-        )
     return figures, tables
-
-
-def _figure(
-    ctx: Ctx,
-    e: Env,
-    cap: str | None,
-    lo: int,
-    hi: int,
-    subs: list[SubFigure],
-    sub_spans: list[tuple[int, int]],
-    has_tikz: bool,
-    n: int,
-) -> Figure:
-    if cap is None and not subs:
-        ctx.sink.add(
-            "figure_no_caption",
-            f"{e.name} without \\caption",
-            *ctx.flat.origin(e.start),
-        )
-    own = ctx.graphics(lo, hi, sub_spans)
-    return Figure(
-        id=f"fig-{n + 1:03d}",
-        env=e.name,
-        labels=_labels(ctx.s, lo, hi, sub_spans),
-        caption=cap,
-        caption_expanded=ctx.expand(cap, e.start) if cap is not None else None,
-        graphics=own,
-        subfigures=subs,
-        has_tikz=has_tikz,
-        loc=ctx.flat.loc(e.start, e.end),
-        **ctx.section_fields(e.start),  # type: ignore[arg-type]
-    )
 
 
 def extract_sections(ctx: Ctx) -> list[Section]:
@@ -1331,12 +1708,21 @@ def parse_tex(
         )
         lo, hi = 0, len(s)
 
-    if re.search(r"\\includepdf(?![a-zA-Z@])", s[lo:hi]):
-        sink.add(
-            "includepdf",
-            "body embeds a PDF via \\includepdf; source has little or no LaTeX content",
-            main,
-        )
+    # Macros that open a numbered math env (\newcommand{\be}{\begin{equation}}) hide
+    # equations from both extraction and numbering; flag them if the body uses them.
+    for name, mac in macros.items():
+        envm = re.search(r"\\begin\s*\{([^}]+)\}", mac.body)
+        if (
+            envm
+            and envm.group(1) in MATH_ENVS
+            and re.search(rf"\\{re.escape(name)}(?![a-zA-Z@])", s[lo:hi])
+        ):
+            sink.add(
+                "math_env_in_macro",
+                f"\\{name} opens {envm.group(1)}; those equations are not extracted",
+                main,
+            )
+    has_includepdf = bool(re.search(r"\\includepdf(?![a-zA-Z@])", s[lo:hi]))
     headings = scan_headings(s, lo, hi)
     ctx = Ctx(
         s=s,
@@ -1366,10 +1752,25 @@ def parse_tex(
         g = read_group(s, m.end() - 1) if m else None
         abstract = " ".join(g[0].split()) if g else None
 
+    pdf_only = has_includepdf and not (headings or equations or figures or tables)
+    if pdf_only:
+        sink.add(
+            "pdf_only",
+            "source only wraps a PDF via \\includepdf; no LaTeX content",
+            main,
+        )
+    elif has_includepdf:
+        sink.add(
+            "includepdf",
+            "body embeds a PDF via \\includepdf; that part is not parsed",
+            main,
+        )
+
     return ParsedPaper(
         arxiv_id=arxiv_id,
         version=version,
         source_sha256=source_sha256,
+        source_kind="pdf_only" if pdf_only else "latex",
         main_tex=main,
         files=flat.files,
         abstract=abstract,

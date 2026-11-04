@@ -217,9 +217,10 @@ def test_equation_env_label_expansion_and_location(paper) -> None:
     assert eq.id == "eq-0001"
     assert eq.env == "equation"
     assert eq.labels == ["eq:loss"]
-    assert "\\label" in eq.latex_raw and "% note" not in eq.latex_raw
+    assert eq.latex_raw == "\\mathcal{L} = -\\log \\sigma(\\piref)"
     assert eq.latex_expanded == "\\mathcal{L} = -\\log \\sigma(\\pi_\\text{ref})"
-    assert eq.n_numbered == 1
+    assert (eq.number, eq.number_source) == ("1", "auto")
+    assert eq.katex_ok is None
     assert eq.section_number == "1" and eq.section_title == "Method"
     assert "loss as follows" in eq.context_before
     assert eq.context_after.startswith("where $\\sigma$")
@@ -235,16 +236,18 @@ def test_align_rows_numbering_and_nested_envs(paper) -> None:
         "\\begin{equation}\\begin{split} a &= b \\\\ &= c \\end{split}\\end{equation}\n"
         "\\begin{equation} q = r \\tag{$\\star$} \\end{equation}"
     )
-    envs = [(e.env, e.n_numbered, e.labels) for e in p.equations]
-    assert envs == [
-        ("align", 2, ["eq:a", "eq:e"]),
-        ("align*", 0, []),
-        ("equation", 1, []),
-        ("equation", 0, []),
+    got = [(e.env, e.number, e.number_source, e.labels) for e in p.equations]
+    assert got == [
+        ("align", "1, 2", "auto", ["eq:a", "eq:e"]),
+        ("align*", None, "none", []),
+        ("equation", "3", "auto", []),
+        ("equation", "$\\star$", "tag", []),
     ]
-    assert p.equations[3].tags == ["$\\star$"]
-    assert "\\label" not in p.equations[0].latex_expanded
-    assert "\\nonumber" not in p.equations[0].latex_expanded
+    rows = [(n.number, n.label, n.row) for n in p.equations[0].numbers]
+    assert rows == [("1", "eq:a", 0), ("2", "eq:e", 2)]
+    for field in ("latex_raw", "latex_expanded"):
+        text = getattr(p.equations[0], field)
+        assert "\\label" not in text and "\\nonumber" not in text
 
 
 def test_display_math_delimiters_and_linebreak_optional_arg(paper) -> None:
@@ -267,10 +270,10 @@ def test_other_math_envs_and_skips_inside_floats(paper) -> None:
         "\\begin{eqnarray} a &=& b \\end{eqnarray}\n"
         "\\begin{table}\\begin{tabular}{c} \\[ x \\] \\end{tabular}\\caption{T}\\end{table}"
     )
-    assert [(e.env, e.n_numbered) for e in p.equations] == [
-        ("gather", 2),
-        ("multline", 1),
-        ("eqnarray", 1),
+    assert [(e.env, e.number) for e in p.equations] == [
+        ("gather", "1, 2"),
+        ("multline", "3"),
+        ("eqnarray", "4"),
     ]
 
 
@@ -305,7 +308,7 @@ def test_figure_caption_label_graphics(paper, tmp_path: Path) -> None:
     (fig,) = p.figures
     assert fig.id == "fig-001" and fig.env == "figure*"
     assert fig.labels == ["fig:wr"]
-    assert fig.caption == "Win rate of \\method{} with {nested} braces \\label{fig:wr}"
+    assert fig.caption == "Win rate of \\method{} with {nested} braces"
     assert fig.caption_expanded == "Win rate of SimPO{} with {nested} braces"
     assert [(g.path, g.file) for g in fig.graphics] == [
         ("figs/plot", "figs/plot.pdf"),
@@ -337,7 +340,7 @@ def test_subfigures_from_input_file(paper) -> None:
     assert fig.caption == "Both panels."
     assert fig.labels == ["fig:both"]
     assert [(s.caption, s.label) for s in fig.subfigures] == [
-        ("Left. \\label{fig:l}", "fig:l"),
+        ("Left.", "fig:l"),
         ("Right", "fig:r"),
     ]
     assert [g.path for s in fig.subfigures for g in s.graphics] == ["x", "y"]
@@ -404,7 +407,8 @@ def test_missing_document_env_falls_back_with_warning(tmp_path: Path) -> None:
 def test_includepdf_wrapper_is_flagged(paper) -> None:
     p = paper("\\includepdf[pages=1-last]{paper.pdf}")
     assert p.equations == [] and p.figures == []
-    assert [w.code for w in p.warnings] == ["includepdf"]
+    assert p.source_kind == "pdf_only"
+    assert [w.code for w in p.warnings] == ["pdf_only"]
 
 
 def test_declare_paired_delimiter() -> None:
@@ -418,3 +422,182 @@ def test_declare_paired_delimiter() -> None:
         ex("\\ip{x}y", "\\DeclarePairedDelimiter{\\ip}{\\langle}{\\rangle}")
         == "\\langle x\\rangle y"
     )
+
+
+# --------------------------------------------------------- equation numbering
+
+
+def numbers(p) -> list[str | None]:
+    return [e.number for e in p.equations]
+
+
+def test_numbers_count_equations_hidden_in_floats(paper) -> None:
+    p = paper(
+        "\\begin{equation}a\\end{equation}\n"
+        "\\begin{table}\\begin{equation}b\\end{equation}\\caption{T}\\end{table}\n"
+        "\\begin{equation}c\\end{equation}"
+    )
+    assert numbers(p) == ["1", "3"]
+
+
+def test_trailing_linebreak_and_notag(paper) -> None:
+    p = paper(
+        "\\begin{align} a \\\\ b \\\\\n\\end{align}\n"
+        "\\begin{equation} c \\notag \\end{equation}\n"
+        "\\begin{equation*} d \\tag{T} \\end{equation*}\n"
+        "\\begin{equation} e \\end{equation}"
+    )
+    assert numbers(p) == ["1, 2", None, "T", "3"]
+
+
+def test_subequations(paper) -> None:
+    p = paper(
+        "\\begin{equation}x\\end{equation}\n"
+        "\\begin{subequations}\\label{eq:grp}\n"
+        "\\begin{align} a \\label{eq:sa} \\\\ b \\end{align}\n"
+        "\\end{subequations}\n"
+        "\\begin{equation}y\\end{equation}"
+    )
+    assert numbers(p) == ["1", "2a, 2b", "3"]
+    assert p.equations[1].number_source == "subequations"
+    assert p.equations[1].numbers[0].label == "eq:sa"
+
+
+def test_numberwithin_section_and_appendix(paper) -> None:
+    p = paper(
+        "\\section{Intro}$$u$$\\begin{equation}a\\end{equation}\\begin{equation}b\\end{equation}\n"
+        "\\section*{Aside}\\begin{equation}c\\end{equation}\n"
+        "\\section{Method}\\begin{equation}d\\end{equation}\n"
+        "\\appendix\\section{Proofs}\\begin{equation}e\\end{equation}\n"
+        "\\subsection{Lemma}\\begin{equation}f\\end{equation}",
+        preamble="\\numberwithin{equation}{section}",
+    )
+    assert numbers(p) == [None, "1.1", "1.2", "1.3", "2.1", "A.1", "A.2"]
+
+
+def test_appendix_without_numberwithin_continues(paper) -> None:
+    p = paper(
+        "\\section{Intro}\\begin{equation}a\\end{equation}\n"
+        "\\appendix\\section{Proofs}\\begin{equation}b\\end{equation}"
+    )
+    assert numbers(p) == ["1", "2"]
+
+
+def test_theequation_redefinition_and_setcounter(paper) -> None:
+    p = paper(
+        "\\section{Intro}\\begin{equation}a\\end{equation}\n"
+        "\\appendix\\setcounter{equation}{0}\n"
+        "\\renewcommand{\\theequation}{\\thesection.\\arabic{equation}}\n"
+        "\\section{Proofs}\\begin{equation}b\\end{equation}\\begin{equation}c\\end{equation}\n"
+        "\\renewcommand\\theequation{S\\arabic{equation}}\\begin{equation}d\\end{equation}"
+    )
+    assert numbers(p) == ["1", "A.1", "A.2", "S3"]
+
+
+def test_unsupported_theequation_falls_back_with_warning(paper) -> None:
+    p = paper(
+        "\\begin{equation}a\\end{equation}",
+        preamble="\\renewcommand{\\theequation}{\\fnsymbol{equation}}",
+    )
+    assert numbers(p) == ["1"]
+    assert [w.code for w in p.warnings] == ["theequation_unsupported"]
+
+
+def test_math_env_hidden_in_macro_warns(paper) -> None:
+    p = paper(
+        "\\be x \\ee",
+        preamble="\\newcommand{\\be}{\\begin{equation}}\\newcommand{\\ee}{\\end{equation}}",
+    )
+    assert "math_env_in_macro" in [w.code for w in p.warnings]
+
+
+# ------------------------------------------------------- float reclassification
+
+
+def test_float_kind_follows_label_prefix(paper) -> None:
+    p = paper(
+        "\\begin{figure}\\begin{tabular}{c} x \\end{tabular}\\caption{Prompt}\\label{tab:prompt}\\end{figure}\n"
+        "\\begin{table}\\includegraphics{plot}\\caption{Plot}\\label{fig:plot}\\end{table}\n"
+        "\\begin{table}\\begin{tabular}{c} y \\end{tabular}\\caption{Plain}\\label{tab:plain}\\end{table}\n"
+        "\\begin{figure}\\includegraphics{z}\\caption{Odd}\\label{fig:z}\\label{tab:z}\\end{figure}"
+    )
+    assert [(t.id, t.env, t.kind_source, t.labels) for t in p.tables] == [
+        ("tab-001", "figure", "label", ["tab:prompt"]),
+        ("tab-002", "table", "env", ["tab:plain"]),
+    ]
+    assert "\\label" not in p.tables[0].latex_raw
+    assert [
+        (f.id, f.env, f.kind_source, [g.path for g in f.graphics]) for f in p.figures
+    ] == [
+        ("fig-001", "table", "label", ["plot"]),
+        ("fig-002", "figure", "env", ["z"]),
+    ]
+
+
+def test_printed_float_numbers_follow_env_not_label(paper) -> None:
+    p = paper(
+        "\\begin{figure}\\includegraphics{a}\\caption{A}\\label{fig:a}\\end{figure}\n"
+        "\\begin{figure}\\begin{tabular}{c}x\\end{tabular}\\caption{Prompt}\\label{tab:p}\\end{figure}\n"
+        "\\begin{figure}\\includegraphics{u}\\caption*{Unnumbered}\\end{figure}\n"
+        "\\begin{table}\\caption{T}\\label{tab:t}\\end{table}\n"
+        "\\begin{figure}\\begin{minipage}{.5\\linewidth}\\captionof{table}{Side table}\\end{minipage}"
+        "\\begin{minipage}{.5\\linewidth}\\includegraphics{b}\\caption{B}\\end{minipage}\\end{figure}\n"
+        "\\setcounter{figure}{9}\\begin{figure}\\includegraphics{c}\\caption{C}\\end{figure}"
+    )
+    figs = [(f.caption, f.printed_kind, f.number) for f in p.figures]
+    tabs = [(t.caption, t.printed_kind, t.number, t.kind_source) for t in p.tables]
+    assert figs == [
+        ("A", "figure", "1"),
+        ("Unnumbered", None, None),
+        ("B", "figure", "3"),
+        ("C", "figure", "10"),
+    ]
+    assert tabs == [
+        ("Prompt", "figure", "2", "label"),
+        ("T", "table", "1", "env"),
+        ("Side table", "table", "2", "env"),
+    ]
+
+
+def test_parbox_side_by_side_tables_and_longtable(paper) -> None:
+    p = paper(
+        "\\begin{table}\\parbox[t]{.3\\linewidth}{\\caption{Left}\\label{tab:l}\\begin{tabular}{c}LCELL\\end{tabular}}"
+        "\\hfill\\parbox[t]{.6\\linewidth}{\\caption{Right}\\label{tab:r}\\begin{tabular}{c}RCELL\\end{tabular}}"
+        "\\end{table}\n"
+        "\\begin{longtable}{c} row \\\\ \\caption{Long}\\label{tab:long}\\end{longtable}"
+    )
+    got = [
+        (t.caption, t.labels, t.number, "LCELL" in t.latex_raw, "RCELL" in t.latex_raw)
+        for t in p.tables
+    ]
+    assert got == [
+        ("Left", ["tab:l"], "1", True, False),
+        ("Right", ["tab:r"], "2", False, True),
+        ("Long", ["tab:long"], "3", False, False),
+    ]
+    assert p.warnings == []
+
+
+def test_multiple_captions_without_boxes_split_by_position(paper) -> None:
+    p = paper(
+        "\\begin{figure}\\includegraphics{a}\\caption{A}\\label{fig:a}"
+        "\\includegraphics{b}\\caption{B}\\label{fig:b}\\end{figure}"
+    )
+    assert [(f.caption, f.labels, [g.path for g in f.graphics]) for f in p.figures] == [
+        ("A", ["fig:a"], ["a"]),
+        ("B", ["fig:b"], ["b"]),
+    ]
+    assert "multiple_captions" in [w.code for w in p.warnings]
+
+
+def test_uncaptioned_longtable_still_consumes_a_table_number(paper) -> None:
+    p = paper(
+        "\\begin{table}\\caption{A}\\end{table}\n"
+        "\\begin{longtable}{c} x \\end{longtable}\n"
+        "\\begin{table}\\caption{B}\\end{table}"
+    )
+    assert [(t.caption, t.number) for t in p.tables] == [
+        ("A", "1"),
+        (None, None),
+        ("B", "3"),
+    ]

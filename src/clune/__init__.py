@@ -1,3 +1,4 @@
+import json
 from typing import TYPE_CHECKING, Annotated
 
 import typer
@@ -96,8 +97,10 @@ def parse(
         out = out_dir / f"{arxiv_id.replace('/', '_')}.json"
         sha = src.archive.sha256 if src.archive else None
         if out.exists() and not force:
-            old = ParsedPaper.model_validate_json(out.read_text())
-            if old.parser_version == PARSER_VERSION and old.source_sha256 == sha:
+            # Check version before validating: older outputs may not fit the schema.
+            raw = json.loads(out.read_text())
+            if raw.get("parser_version") == PARSER_VERSION and raw.get("source_sha256") == sha:
+                old = ParsedPaper.model_validate(raw)
                 typer.echo(f"{arxiv_id:<12} cached    {_parse_summary(old)}")
                 continue
         try:
@@ -117,7 +120,8 @@ def parse(
 def _parse_summary(p: "ParsedPaper") -> str:
     counts = p.warning_counts()
     warn = ", ".join(f"{k}={v}" for k, v in counts.items()) or "-"
-    return (
+    kind = "pdf_only " if p.source_kind == "pdf_only" else ""
+    return kind + (
         f"eq={len(p.equations):<4} fig={len(p.figures):<3} tab={len(p.tables):<3} "
         f"sec={len(p.sections):<3} macros={len(p.macros):<4} warnings={sum(counts.values()):<3} {warn}"
     )

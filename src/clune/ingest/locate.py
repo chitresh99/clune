@@ -33,7 +33,7 @@ from rapidfuzz import fuzz
 
 from clune.ingest.latex_parse import ParsedPaper, WarningSink, expand
 
-LOCATOR_VERSION = "1"
+LOCATOR_VERSION = "2"  # 2: latex_to_plain keeps word boundaries
 HIGH_CONFIDENCE = 0.8
 MAX_CANDIDATES = 5
 ROW_Y_TOL = 3.0  # lines whose vertical centres differ less than this share a row
@@ -237,19 +237,40 @@ _DROP_CMDS = re.compile(
     r"\\(?:cite[a-z]*|ref|eqref|autoref|cref|Cref|label|footnote|url|href)\*?"
     r"(?:\[[^\]]*\])*\{[^{}]*\}"
 )
+# Commands that render as a space (or nothing) between words. pylatexenc turns
+# unknown ones into "" and eats the space after them, fusing "did\xspace the".
+_SPACE_CMDS = re.compile(
+    r"\\(?:xspace|newline|linebreak|par|noindent|quad|qquad|hfill|vfill|"
+    r"smallskip|medskip|bigskip|hspace\*?\{[^{}]*\}|vspace\*?\{[^{}]*\})(?![a-zA-Z])(?:\{\})?"
+)
+# A control word glued to the previous word ("and\log", "\text{and}\log"), or
+# followed by a space and a word ("\log of", where TeX and pylatexenc eat the
+# space), is a word boundary once rendered. The boundary is written as "~":
+# pylatexenc ignores plain spaces in math mode but renders "~" as a no-break
+# space, which normalize() turns back into a space. Single-letter control words
+# are accents (\H{o}, \v{s}) or letters (\o, \l) and stay attached.
+_GLUED_CS = re.compile(r"(?<=[A-Za-z0-9}])\\(?=[a-zA-Z]{2})")
+_CS_THEN_WORD = re.compile(r"(\\[a-zA-Z]{2,}) +(?=[A-Za-z])")
 _plain = None
 
 
 def latex_to_plain(s: str) -> str:
-    """Approximate rendered text for a LaTeX snippet (for fuzzy matching only)."""
+    r"""Approximate rendered text for a LaTeX snippet (for fuzzy matching only).
+
+    Word boundaries are kept: a control word never fuses the words around it.
+    `strict_latex_spaces=False` keeps the space after a control word, which
+    TeX drops in text but which separates tokens in math ("\log p")."""
     global _plain
     s = _DROP_CMDS.sub(" ", s)
+    s = _SPACE_CMDS.sub(" ", s)
+    s = _GLUED_CS.sub(r"~\\", s)
+    s = _CS_THEN_WORD.sub(r"\1~", s)
     try:
         if _plain is None:
             from pylatexenc.latex2text import LatexNodes2Text
 
             logging.getLogger("pylatexenc").setLevel(logging.ERROR)
-            _plain = LatexNodes2Text(math_mode="text", strict_latex_spaces=True)
+            _plain = LatexNodes2Text(math_mode="text", strict_latex_spaces=False)
         out = _plain.latex_to_text(s)
     except Exception:  # noqa: BLE001 - pylatexenc chokes on odd input; fall back to regex
         out = re.sub(r"\\[a-zA-Z@]+\*?|[{}$^_&~]", " ", s)

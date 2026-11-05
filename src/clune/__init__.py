@@ -248,9 +248,135 @@ def check(
 
 
 @app.command()
-def gen_eval() -> None:
-    """Generate eval questions from LaTeX."""
-    raise NotImplementedError
+def gen_eval(
+    ids: Annotated[list[str] | None, typer.Option("--id", help="Only these arXiv ids.")] = None,
+    per_type: Annotated[int, typer.Option(help="Questions attempted per type per paper.")] = 2,
+    seed: Annotated[int, typer.Option(help="Sampling seed.")] = 0,
+    run: Annotated[str, typer.Option(help="Output folder under data/eval/.")] = "dry_run",
+    show: Annotated[int, typer.Option(help="Print N sample questions, spread over types.")] = 10,
+) -> None:
+    """Generate eval questions from LaTeX with Gemini: data/eval/{run}/."""
+    import logging
+
+    from clune import config, paths
+    from clune.eval.equivalence import EqRef, canonical, find_equivalents
+    from clune.eval.generate import QTYPES, generate, write_outputs
+    from clune.eval.llm import GeminiJSON
+    from clune.ingest.latex_parse import ParsedPaper
+    from clune.ingest.locate import LocatedPaper, load_pdf
+    from clune.ingest.manifest import load_resolved
+
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
+    manifest = {p.arxiv_id: p for p in load_resolved(paths.resolved_manifest()).papers}
+    inputs = []
+    for arxiv_id, rec, parsed_path in _parsed_papers(ids):
+        parsed = ParsedPaper.model_validate_json(parsed_path.read_text())
+        located_path = paths.located_dir() / parsed_path.name
+        if parsed.source_kind == "pdf_only":
+            typer.echo(f"{arxiv_id:<12} skipped   (pdf_only)")
+            continue
+        if not located_path.exists():
+            typer.echo(f"{arxiv_id:<12} skipped   (not located; run clune locate)")
+            continue
+        located = LocatedPaper.model_validate_json(located_path.read_text())
+        if located.parser_version != parsed.parser_version:
+            typer.echo(f"{arxiv_id:<12} skipped   (located is stale; rerun clune locate)")
+            continue
+        assert rec.pdf is not None
+        inputs.append((manifest[arxiv_id], parsed, located, load_pdf(paths.data_dir() / rec.pdf.path)))
+
+    # Equivalent equations are searched over every located LaTeX paper, not only --id.
+    eq_refs = []
+    for located_path in sorted(paths.located_dir().glob("*.json")):
+        parsed_path = paths.parsed_dir() / located_path.name
+        if not parsed_path.exists():
+            continue
+        lp = LocatedPaper.model_validate_json(located_path.read_text())
+        pp = ParsedPaper.model_validate_json(parsed_path.read_text())
+        for eq in pp.equations:
+            o = lp.objects.get(eq.id)
+            eq_refs.append(
+                EqRef(pp.arxiv_id, eq.id, o.page if o else None, o.confidence if o else 0.0,
+                      canonical(eq.latex_expanded))
+            )
+    equivalents = find_equivalents(eq_refs)
+
+    llm = GeminiJSON(paths.data_dir() / "eval" / "cache")
+    questions, rejected, report = generate(
+        inputs, llm, per_type, seed, list(manifest), equivalents,
+        on_progress=lambda tag, cached: typer.echo(f"  {'cache' if cached else 'api  '} {tag}"),
+    )
+    out = paths.data_dir() / "eval" / run
+    s = llm.stats
+    write_outputs(
+        out, questions, rejected, report,
+        {"model": llm.model, "papers": [p.arxiv_id for p, *_ in inputs],
+         "per_type": per_type, "seed": seed,
+         "api": {"calls": s.calls, "cache_hits": s.cache_hits, "retries": s.retries,
+                 "input_tokens": s.input_tokens, "output_tokens": s.output_tokens,
+                 "thinking_tokens": s.thinking_tokens, "errors": s.errors}},
+    )
+
+    typer.echo(
+        f"\nAPI calls {s.calls}, cache hits {s.cache_hits}, retries {s.retries}, tokens in/out/thinking "
+        f"{s.input_tokens}/{s.output_tokens}/{s.thinking_tokens}  (model {config.GEMINI_MODEL})"
+    )
+    typer.echo("\nSources available (gold confidence >= 0.8):")
+    for pid, counts in report.sources_available.items():
+        typer.echo(f"  {pid:<12} " + " ".join(f"{k}={v}" for k, v in counts.items()))
+    typer.echo("Skipped sources (qualitative examples, non-numeric tables):")
+    for pid, counts in report.skipped_sources.items():
+        typer.echo(f"  {pid:<12} " + (" ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "-"))
+    typer.echo(
+        "\nEquation alternatives (gold equations | with a cross-paper equivalent | "
+        "same-paper restatement only | links):"
+    )
+    for pid, a in report.alternatives.items():
+        typer.echo(
+            f"  {pid:<12} {a['gold_equations']:>4} | {a['with_cross_paper_alternative']:>3} | "
+            f"{a['with_same_paper_restatement_only']:>3} | {a['alternative_links']:>3}"
+        )
+    typer.echo("\n type               attempted accepted rejected")
+    for qt in QTYPES:
+        typer.echo(
+            f" {qt:<18} {report.attempted[qt]:>9} {report.accepted[qt]:>8} {report.rejected_by_type[qt]:>8}"
+        )
+    typer.echo(f"\nRejected: {report.rejected_total} (a question can trip several rules)")
+    for rule, n in sorted(report.rejected_by_rule.items(), key=lambda t: -t[1]):
+        typer.echo(f"  {rule:<16} {n}")
+
+    if show:
+        by_type = {qt: [q for q in questions if q.type == qt] for qt in QTYPES}
+        picked = []
+        while len(picked) < show and any(by_type.values()):
+            for qt in QTYPES:
+                if by_type[qt] and len(picked) < show:
+                    picked.append(by_type[qt].pop(0))
+        typer.echo(f"\nSample questions ({len(picked)}):")
+        for q in picked:
+            typer.echo(
+                f"\n[{q.type}] {q.paper_id} {q.object_label} p{q.page} (conf {q.locate_confidence:.2f})\n"
+                f"  Q: {q.question}\n  A: {q.answer}"
+                + (f"\n  LaTeX: {q.answer_latex[:160]}" if q.answer_latex else "")
+                + (
+                    "\n  also gold: " + ", ".join(
+                        f"{g.paper_id}#{g.object_id} p{g.page}" for g in q.gold_alternatives
+                    )
+                    if q.gold_alternatives else ""
+                )
+                + (
+                    f"\n  answer_in_caption: {q.answer_in_caption} "
+                    f"(overlap {q.answer_caption_overlap})"
+                    if q.answer_in_caption is not None else ""
+                )
+            )
+    typer.echo(f"\nWrote {out}/questions.jsonl ({len(questions)}), rejected.jsonl, summary.json")
+    if report.not_generated:
+        typer.echo(
+            f"\nStopped early: {report.not_generated} source(s) not generated ({s.errors[-1]}). "
+            "Rerun later; cached responses are reused.", err=True,
+        )
+        raise typer.Exit(2)
 
 
 @app.command()

@@ -4,7 +4,10 @@ Living design doc. CLAUDE.md states the goals; this file records how we are
 building it, what we decided and why, and what comes next. Update it at the end
 of every step so it survives a context reset.
 
-Status (2026-11-05): steps 1–3 done. Next: step 4, eval question generation.
+Status (2026-11-05): steps 1–3 done. Step 4 in progress: `clune gen-eval` is
+built and the second dry run (DPO + KTO, 20 sources) is reviewed below, after
+the review fixes (shared-equation alternatives, qualitative-example filter,
+word-fusion fix, `answer_in_caption`). Next: hand check, then the full run.
 
 ## Build order
 
@@ -16,7 +19,7 @@ because every eval question needs a gold page and locate produces it.
 | 1 | Manifest + download | `clune manifest verify`, `clune download` | `data/manifest.resolved.json`, `data/raw/` | done |
 | 2 | LaTeX parsing | `clune parse`, `clune check` | `data/parsed/{id}.json` | done |
 | 3 | Page mapping | `clune locate` | `data/located/{id}.json` | done |
-| 4 | Eval question generation + hand check | `clune gen-eval` | `data/eval/` | next |
+| 4 | Eval question generation + hand check | `clune gen-eval` | `data/eval/{run}/` | in progress |
 | 5 | Text pipeline + scoring end to end | `clune evaluate --pipeline text` | `results/` | |
 | 6 | LaTeX pipeline | | | |
 | 7 | Vision pipeline | | | |
@@ -27,7 +30,8 @@ because every eval question needs a gold page and locate produces it.
 Every stage is a CLI command, caches to disk, and can be rerun on its own.
 Work happens on `main` with a commit per working stage, and nothing is pushed
 unless asked. Run order for a fresh checkout:
-`clune manifest verify` → `clune download` → `clune parse` → `clune check` → `clune locate`.
+`clune manifest verify` → `clune download` → `clune parse` → `clune check` →
+`clune locate` → `clune gen-eval`.
 
 ## Decisions so far
 
@@ -43,7 +47,8 @@ unless asked. Run order for a fresh checkout:
   links, no absolute or `..` paths, and caps on file count and size.
 - `data/raw/download_log.jsonl` is append-only. The latest ok record per id,
   checked by sha256, is the cache.
-- LLM provider is Gemini (`google-genai`, `GOOGLE_API_KEY`).
+- LLM provider is Gemini (`google-genai`, `GOOGLE_API_KEY`). See step 4 for the
+  model.
 
 ### Step 2 (LaTeX parsing)
 - The parser is string-level with no TeX engine (no TeX toolchain is installed
@@ -94,7 +99,7 @@ unless asked. Run order for a fresh checkout:
 - PPO (1707.06347): the arXiv e-print is a one-page wrapper around
   `\includepdf{ppo-min.pdf}`. It is kept in the corpus with
   `source_kind = "pdf_only"`: text and vision pipelines can index it, but it gets
-  no LaTeX-derived eval questions, and check/locate skip it.
+  no LaTeX-derived eval questions, and check/locate/gen-eval skip it.
 - `katex_ok` exists on equations and is `null` for now. A later pass will
   render `latex_expanded` with KaTeX and fill it (the demo UI depends on it).
 
@@ -173,13 +178,17 @@ High confidence = confidence ≥ 0.8.
 | 2305.18290 DPO | 76/79 (96%) | 30/32 | 5/5 | 10/11 | 31/31 |
 | 2309.00267 RLAIF | 76/77 (99%) | 4/5 | 6/6 | 24/24 | 42/42 |
 | 2310.12036 IPO | 63/66 (95%) | 41/42 | 2/2 | – | 20/22 |
-| 2402.01306 KTO | 74/79 (94%) | 41/46 | 6/6 | 6/6 | 21/21 |
+| 2402.01306 KTO | 75/79 (95%) | 42/46 | 6/6 | 6/6 | 21/21 |
 | 2402.03300 DeepSeekMath | 74/74 (100%) | 21/21 | 7/7 | 10/10 | 36/36 |
 | 2403.07691 ORPO | 69/69 (100%) | 18/18 | 12/12 | 7/7 | 32/32 |
 | 2405.14734 SimPO | 64/64 (100%) | 12/12 | 8/8 | 20/20 | 24/24 |
-| **all** | **788/803 (98%)** | | | | |
+| **all** | **789/803 (98%)** | | | | |
 
-No object is unlocated and there are no order violations. The 15 below 0.8
+(locator_version 2. The `latex_to_plain` word-boundary fix in step 4 moved 27
+confidences by under 0.02, changed no page, and lifted KTO eq-0042 from 0.795
+to 0.801.)
+
+No object is unlocated and there are no order violations. The 14 below 0.8
 are mostly unnumbered equations at page breaks, or a restated equation that
 appears on two pages (DPO eq-0015: p15 0.88 vs p16 0.88). The rest are the two
 uncaptioned InstructGPT longtables (on the right pages, 26 and 30, next to
@@ -189,6 +198,164 @@ table.
 Validation of the fuzzy fallback: on all 95 numbered equations that have a
 "(N)" anchor, the fuzzy method alone (number hidden) picks the same page 94
 times (99%), before any order constraints.
+
+### Step 4 (eval generation): as built
+Implemented in `src/clune/eval/` (`generate.py`, `llm.py`, `leakage.py`,
+`equivalence.py`), with
+the model settings in `src/clune/config.py`. Command: `clune gen-eval`
+(`--id`, `--per-type`, `--seed`, `--run`, `--show`).
+- **Model: `gemini-3.5-flash`.** The first choice, `gemini-3.8-flash`, and
+  `gemini-3.7-flash` both returned repeated 503 "high demand" errors at build
+  time; 3.5 Flash responded. The model is pinned (no "-latest") and lives only in
+  `config.py`, with thinking level "low" and temperature 0.4. Changing any of
+  these changes the cache key, so old responses are not reused.
+- **Cache.** Every Gemini response is stored under `data/eval/cache/`, keyed on
+  model, prompts and generation config. Reruns of the same run cost no API
+  calls, and an interrupted run resumes where it stopped.
+- **Rate limits.** Calls back off on 429 and 5xx and honour a server-requested
+  retry delay. Observed on the free tier: the 20-call dry run took over 30
+  minutes, mostly waiting on 503s and one 429 asking for about 16 minutes. A
+  later 429 asked for 86395 s (a daily quota). A server-requested wait longer
+  than `LLM_MAX_SERVER_WAIT_S` (1200 s) now raises `QuotaExhausted`: the run
+  stops calling, writes what it has, counts the rest as `not_generated`, and
+  exits 2; rerunning resumes from the cache. A full run of a few hundred
+  questions should run unattended (overnight) or on a billed key.
+- **Gold sources per type:**
+  - `equation`, `paraphrased-math`: equations with located confidence ≥ 0.8.
+    Source text is `latex_expanded` plus `context_before`/`context_after`.
+    Equations with `labels` but no `numbers` (a label on a starred env) are
+    skipped.
+  - `figure`: figures with located confidence ≥ 0.8, using `caption_expanded`
+    and context. Text-only figures (`graphics == [] and not has_tikz and not
+    subfigures`) are skipped.
+  - `table`: tables with located confidence ≥ 0.8, using the caption and cell
+    text. Tables with fewer than 1 digit per 100 characters of LaTeX
+    (`MIN_TABLE_DIGIT_DENSITY`) are skipped as `non_numeric_table`: prompt
+    templates, labeler instructions, prose cells.
+  - `text`: section paragraphs. These are **not** located objects. Each
+    paragraph is pinned to a PDF page by fuzzy matching, and only kept when the
+    match scores ≥ 0.85 (`TEXT_MIN_MATCH`). This is a weaker kind of gold label
+    than an anchor, so text-question scores carry more label noise.
+  - Sections whose titles match acknowledgements, author contributions,
+    contributions, broader impact, ethics, reproducibility or limitations give
+    no text questions.
+  - **Qualitative examples are skipped** (`is_qualitative`): tables whose
+    caption reads as sample outputs or judge verdicts ("Sample summaries ...",
+    "Examples of evaluations ...", "GPT-4 chooses DPO over GT", "A case study
+    ...", "An AlpacaEval 2 generation from ..."), and tables and text
+    paragraphs in sections titled like "Random samples", "Sample Responses and
+    GPT-4 Judgments", "Qualitative Analysis", "... Prompts". Free-text samples
+    make poor gold: no values, and they look alike across papers. A section
+    that measures judgments ("Validating GPT-4 judgments with human
+    judgments") is kept, as is IPO's "Illustrative Examples" (toy math). Counts
+    are reported as `skipped_sources` per paper.
+- **Shared equations get alternative gold** (`eval/equivalence.py`). The KL
+  objective, Bradley-Terry, the reward-model loss, the closed-form optimal
+  policy and the DPO loss appear in several papers, so a question about one has
+  several right answers. Each equation is canonicalized: layout, fonts, sizing,
+  braces and expectation subscripts dropped; notation unified (pi_theta, pi^*,
+  pi_r -> PI; pi_ref -> PIREF, pi_SFT kept distinct; r_phi, r^* -> R; y_w, y_1,
+  y^+ -> YW; y_l, y_2, y^- -> YL; KL spellings; the coefficient in front of KL,
+  beta or tau; a leading max_pi; plain (y|x)/(x,y) arguments). Two equations
+  match when the canonical strings are equal (`exact`), or when the right-hand
+  sides have the same multiset of math tokens, ignoring brackets and commas, and
+  a fuzzy order ratio ≥ 80 (`fuzzy`). A character-level fuzzy ratio alone was
+  tried first and rejected: at ≥ 92 it paired DPO with "DPO + margin γ", RFT
+  with online RFT (π_sft vs π_θ), ORPO's odds ratio with the probability ratio,
+  and ∂/∂u_a with ∂/∂u_b. The search runs over every located LaTeX paper, not
+  just `--id`. Matches go into `gold_alternatives` (other papers, and
+  restatements of the same equation elsewhere in the same paper). Over the 11
+  LaTeX papers it finds 31 pairs, 21 of them across papers, all checked by eye.
+  It cannot see PPO (pdf_only), so PPO's clipped objective is never an
+  alternative.
+- **Equation sampling is weighted toward unique equations**: weight
+  1 / (1 + number of other papers that share the equation), with
+  Efraimidis-Spirakis keys, so it stays deterministic per seed. Other types keep
+  the plain seeded shuffle; that keeps their cache keys stable.
+- **`answer_in_caption`** (figure questions): true when ≥ 70% of the answer's
+  content words appear in the caption plus subfigure captions
+  (`answer_caption_overlap` stores the share). Results can then separate
+  caption-answerable figure questions, which text retrieval can answer, from
+  plot-only ones.
+- **Masking before generation.** Method names (the paper's own acronym and full
+  name) are masked in the source text sent to the model, so it cannot copy them
+  into the question.
+- **Prompt rules** ask for one natural researcher-style sentence under 45 words,
+  a short answer, no paper/method/author names, no printed numbers, and no
+  "this paper"/"the authors"/"the figure" phrasing. The model may return
+  `usable: false` when an object cannot support a good question of the
+  requested type.
+- **Leakage rules, enforced in code after generation.** A question is rejected
+  if any rule fires, and every rule that fires is counted:
+  - paper title
+  - method acronym or full method name of any corpus paper (whole word,
+    case-insensitive, also "DPO's" and "SimPO-trained")
+  - author name
+  - arXiv id, or the word "arxiv"
+  - printed number: "Equation 3", "Fig. 2", "Table 1", "Section 4", "§4",
+    "Appendix B", lemma/theorem/algorithm numbers, a bare "(5)", or `\ref` /
+    `\label` text
+  - math notation in a `paraphrased-math` question (`$`, `\`, `^`, `_`, `=`,
+    Greek or math symbols)
+  - near-duplicate of an already accepted question
+- **Sampling.** `--per-type` sources per type per paper (default 2), chosen
+  deterministically with `--seed` (default 0), so a run is reproducible.
+- **Outputs** go to `data/eval/{run}/` (default run name `dry_run`), see the
+  eval schema below.
+- **`no_answer` rule** (added after the second dry run): a gold answer saying
+  the object does not contain one ("not reported (denoted as '-')", "N/A",
+  "-") rejects the question.
+- **Fused words** ("andlog", "didthe"): the cause was `locate.latex_to_plain`.
+  pylatexenc renders unknown or spacing macros (`\xspace`, `\newline`) as
+  nothing and eats the following space, and it glues a control word onto the
+  word before it (`and\log`, `\text{and}\log`) or after it (`\log of`). Fixed
+  with a pre-pass that turns spacing macros into spaces and writes "~" at control
+  word boundaries (pylatexenc ignores spaces in math mode but renders "~"). The
+  eval prompts send raw LaTeX, not this text, and no fused word was found in the
+  first dry run's prompts, questions or answers, so the earlier report probably
+  came from this converter's output. It feeds paragraph length and page pinning
+  for text questions, the figure caption overlap, and locate's fuzzy matching.
+- Tests: `tests/test_leakage.py` covers each leakage rule, near-duplicate
+  detection and masking. `tests/test_eval_sources.py` covers word boundaries in
+  `latex_to_plain`, equation equivalence (positive and negative pairs taken from
+  the corpus), the qualitative filter, caption overlap and weighted sampling.
+
+#### Step 4 dry runs (DPO + KTO, `--per-type 2`, seed 0)
+**Run 1** (gen_version 1): 20 attempted, 18 accepted, 2 `unusable` (the model
+declined), 0 leakage rejections. Review found: shared equations (KL objective,
+Bradley-Terry) with only one gold; sample-output and judge-verdict tables used
+as sources (DPO's "GPT-4 chooses GT over DPO" table produced a question about
+why the judge preferred one answer); reported fused words. All fixed above.
+
+**Run 2** (gen_version 2, same prompts): 12 new API calls, 8 cache hits (the
+figure, KTO table and text sources whose selection did not change); the rerun
+after the no_answer rule made 0 calls.
+
+| type | attempted | accepted | rejected |
+|---|---|---|---|
+| equation | 4 | 3 | 1 (other_method) |
+| paraphrased-math | 4 | 4 | 0 |
+| figure | 4 | 4 | 0 |
+| table | 4 | 2 | 2 (other_method: "PPO"; no_answer) |
+| text | 4 | 3 | 1 (unusable) |
+
+- Sources skipped: DPO 8 qualitative tables + 1 qualitative section; KTO 1
+  qualitative table. Table sources left: DPO 2 of 11 (its other tables are
+  sample responses and GPT-4 judgments), KTO 5.
+- Equation alternatives (gold-eligible equations / with a cross-paper
+  equivalent / same-paper restatement only / links): DPO 29 / 8 / 2 / 25,
+  KTO 41 / 5 / 2 / 16. Corpus-wide: 31 equivalent pairs, 21 across papers.
+- Weighted sampling: 1 of the 8 sampled equations (DPO eq 11, the KL objective,
+  also in IPO and KTO) has cross-paper alternatives, and it carries them as gold.
+- `answer_in_caption`: all 4 figure questions false (overlap 0.10–0.56); their
+  answers come from the discussion paragraphs, not the caption.
+- Fused words in output: none.
+- Observations for the hand check: KTO's Figure 3 question calls DPO "a
+  popular reference-free implicit preference optimization method", a
+  paraphrase the name rules cannot catch. Several questions say "the proposed
+  method", which hints that the answer is the paper's own contribution. Long
+  derivation rows (KTO's loss-neutrality expansion) give long, clumsy
+  paraphrased-math questions.
 
 ## Parsed schema: `data/parsed/{id}.json` (parser_version 4)
 
@@ -244,7 +411,7 @@ Current corpus warnings: PPO `pdf_only=1`; InstructGPT `table_no_caption=2`
 (the two longtables); DPO `table_no_caption=1`; DeepSeekMath
 `macro_redefined=3` (harmless: `\Re`, `\Im`, `\paragraphautorefname`). Others: 0.
 
-## Located schema: `data/located/{id}.json` (locator_version 1)
+## Located schema: `data/located/{id}.json` (locator_version 2)
 
 ```
 LocatedPaper
@@ -268,6 +435,38 @@ Cache key: `locator_version` + `parser_version` + `source_sha256` +
 `pdf_sha256`. Bump `LOCATOR_VERSION` when locate output changes; locate trusts
 `parser_version` to signal parsed changes.
 
+## Eval schema: `data/eval/{run}/`
+
+```
+questions.jsonl   one accepted question per line:
+  id                 stable question id
+  type               "equation" | "paraphrased-math" | "figure" | "table" | "text"
+  question           the question text
+  answer             short gold answer (a value, phrase or one sentence)
+  answer_latex       gold LaTeX for equation types | null
+  paper_id           arXiv id of the gold paper
+  page               gold 1-based physical page
+  object_id          gold object ("eq-0007", "fig-003", ...; paragraphs for text)
+  object_label       human-readable label ("eq (7)", "Figure 3", ...)
+  locate_confidence  confidence of the gold page
+  locate_method      how the gold page was found
+  bbox               gold region in PDF points | null
+  paragraph          text questions: paragraph index in the section | null
+  gold_alternatives  equation types: [{paper_id, object_id, page, confidence,
+                     match ("exact" | "fuzzy")}], equivalent equations elsewhere
+  answer_in_caption  figure questions: answer readable from the caption | null
+  answer_caption_overlap  share of answer content words in the caption | null
+  model, gen_version, cache_key
+rejected.jsonl    rejected questions, with every leakage rule that fired
+summary.json      model, papers, per_type, seed, sources available per paper,
+                  attempted/accepted/rejected per type, rejections per rule,
+                  API calls, cache hits, retries and token counts,
+                  skipped_sources, equation_alternatives per paper,
+                  figure_answer_in_caption counts, not_generated
+```
+
+The cache in `data/eval/cache/` is shared across runs.
+
 ## Step 3 design (original, kept for reference)
 
 Goal: for every equation, figure and table, find the 1-based physical page in
@@ -279,7 +478,10 @@ neighbour bounds from document order; and optional synctex (recompile with
 `latexmk -synctex=1` in a sandbox, accept only when the arXiv PDF page passes
 the text check). See "Step 3 (page mapping): as built" for what changed.
 
-## Step 4 pointers (eval generation)
+## Step 4 pointers (original, kept for reference)
+These were written before step 4 was built. "Step 4 (eval generation): as
+built" supersedes them; the one deliberate departure is that text questions
+use fuzzy-pinned paragraphs, not located objects.
 - Only use objects with `located.confidence >= 0.8` as gold. The gold page is
   `located.page`, and the bbox, when present, is for the demo UI.
 - Question source text: equations use `latex_expanded`, `context_before` and
@@ -311,6 +513,20 @@ the text check). See "Step 3 (page mapping): as built" for what changed.
 - An equation whose rows break across a page gets one page: the one with its
   best-scoring number anchor (ties go to the earlier page). Its bbox covers only
   that page. Whether any seed has such an equation has not been checked.
+- **Same-model bias.** All questions are written by one Gemini model. If Gemini
+  also answers questions in the pipelines, answer-quality scores may be
+  inflated. Retrieval scores are unaffected, since they only check the gold
+  page and object. Consider answering with a different model, or report this
+  caveat with the results.
+- **Hand check pending.** CLAUDE.md requires hand-checking a random sample of 30
+  questions and recording the pass rate. Not done yet; it gates the full run.
+- **Paraphrased method names slip through.** The leakage rules match names,
+  not descriptions ("a popular reference-free implicit preference
+  optimization method" for DPO). The hand check should count these.
+- **Text-question labels are weaker** than anchored labels (fuzzy page pinning
+  at ≥ 0.85, not a located object). Report text-question results separately.
+- Free-tier rate limits make a full generation run slow (see step 4). Plan it as
+  an unattended run, or use a billed key.
 - Seed corpus is 12 papers; CLAUDE.md targets 50 to 80. Expanding it is not yet
   scheduled. Warnings and `clune check` failures on new papers will show what to
   fix next.

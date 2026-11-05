@@ -227,6 +227,7 @@ data/parsed/**
 data/pages/**
 data/index/**
 data/located/**
+data/eval/**
 !data/**/.gitkeep
 .env
 .venv/

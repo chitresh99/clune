@@ -239,3 +239,4 @@ __pycache__/
 .claude/settings.local.json
 
 /clune_data_st
+/clune_data

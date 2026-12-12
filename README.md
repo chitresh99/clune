@@ -33,15 +33,17 @@ The whole problem reduces to one question: **of all the text I have, which few h
 This project uses [uv](https://docs.astral.sh/uv/). From the project folder:
 
 ```bash
-uv sync --extra ann                      # creates .venv, installs numpy + faiss-cpu + pytest
+uv sync                                  # creates .venv; installs numpy, faiss-cpu, openai, python-dotenv, pytest
+cp .env.example .env                     # then add your OPENROUTER_API_KEY (optional, see below)
 uv run clune demo                        # ingest a built-in corpus, run three queries
 uv run clune eval                        # recall@k and MRR on labelled queries
+uv run clune eval --rerank               # same, with cross-encoder reranking (needs the models extra)
 uv run clune capacity --docs 100000000
 uv run clune bench-ann                   # measured Flat vs IVF-PQ recall and latency
-uv run pytest -q                         # 12 tests
+uv run pytest -q                         # 14 tests
 ```
 
-`uv run python -m clune ...` works too. faiss is optional: plain `uv sync` installs without it and clune falls back to exact NumPy search.
+`uv run python -m clune ...` works too.
 
 Your own data, as JSONL with one `{"id": ..., "text": ..., "metadata": {...}}` per line:
 
@@ -49,7 +51,10 @@ Your own data, as JSONL with one `{"id": ..., "text": ..., "metadata": {...}}` p
 uv run clune ingest docs.jsonl --data ./clune_data
 uv run clune query "how does product quantization work" --data ./clune_data
 uv run clune query "..." --data ./clune_data --filter '{"lang": "en"}'
+uv run clune query "..." --data ./clune_data --rerank   # cross-encoder reranking
 ```
+
+Replace `"..."` with your question, and point `--data` at a folder you have ingested into. Use a new `--data` folder whenever you change the embedder: clune refuses to mix vectors from two models in one index.
 
 Using it as a library:
 
@@ -62,29 +67,53 @@ result = rag.query("how does product quantization work")
 print(result.answer, result.sources, result.timings_ms)
 ```
 
-Optional upgrades, all detected automatically:
+### Real embeddings and reranking
 
-| Install | What changes |
-|---|---|
-| `uv sync --extra models` | `--embedder all-MiniLM-L6-v2` (or any sentence-transformers model) gives real semantic embeddings; `CrossEncoderReranker` becomes available |
-| `uv sync --extra llm` + `OPENROUTER_API_KEY` | Answers come from an LLM through OpenRouter instead of the extractive fallback |
-| `uv sync --all-extras` | Everything above |
+```bash
+uv sync --extra models
+uv run clune ingest docs.jsonl --data ./clune_data_st --embedder all-MiniLM-L6-v2
+uv run clune query "your question" --data ./clune_data_st --rerank
+uv run clune query "your question" --data ./clune_data_st --rerank --rerank-model cross-encoder/ms-marco-MiniLM-L-12-v2
+```
 
-Note that each `uv sync` sets the environment to exactly the extras you list, so combine them in one command, for example `uv sync --extra ann --extra llm`.
+The `models` extra installs sentence-transformers. `--embedder` picks any sentence-transformers bi-encoder for dense retrieval. `--rerank` turns on the cross-encoder (default `cross-encoder/ms-marco-MiniLM-L-6-v2`), and `--rerank-model` swaps in another one. Without `--rerank`, results keep their fused order.
+
+### Hugging Face models
+
+Embedders and rerankers are downloaded once from the Hugging Face Hub, cached in `~/.cache/huggingface`, and run locally. Your documents are never sent anywhere. Useful `.env` settings:
+
+```
+HF_TOKEN=hf_...          # optional: removes the unauthenticated warning, higher rate limits
+HF_HUB_OFFLINE=1         # after models are cached: load from cache, no network calls
+HF_HUB_VERBOSITY=error   # hide informational Hub messages
+```
+
+With `HF_HUB_OFFLINE=1`, a model that is not cached yet cannot be downloaded. For the first run of a new model, override it for one command:
+
+```bash
+HF_HUB_OFFLINE=0 uv run clune eval --rerank
+```
+
+Read tokens are created at huggingface.co/settings/tokens.
 
 ### LLM answers through OpenRouter
 
-clune calls OpenRouter with the `openai` SDK pointed at `https://openrouter.ai/api/v1`. The key is read from the environment, never from code:
+clune calls OpenRouter with the `openai` SDK pointed at `https://openrouter.ai/api/v1`. The key is read from a `.env` file in the project folder, never from code. Copy the template and fill it in:
 
 ```bash
-export OPENROUTER_API_KEY=sk-or-...                 # macOS / Linux
-$env:OPENROUTER_API_KEY="sk-or-..."                 # Windows PowerShell
-export CLUNE_LLM_MODEL=meta/muse-ember-1.1:free     # optional; any OpenRouter model id
+cp .env.example .env        # Windows: copy .env.example .env
 ```
+
+```
+OPENROUTER_API_KEY=sk-or-...
+CLUNE_LLM_MODEL=meta/muse-ember-1.1:free     # optional; any OpenRouter model id
+```
+
+The CLI loads `.env` automatically from the current folder or the nearest parent. `.env` is in `.gitignore`, so the key never gets committed. Variables already set in your shell take priority over the file. When using clune as a library, call `dotenv.load_dotenv()` yourself before creating `RAG`.
 
 Defaults live in `config.py`: model `meta/muse-ember-1.1:free`, `max_answer_tokens = 2000`, `reasoning_effort = "medium"` (sent as `extra_body={"reasoning": {"effort": ...}}`). Reasoning models spend part of `max_tokens` on hidden reasoning before the visible answer, which is why the budget is 2000 and not a few hundred. If the budget runs out before any answer text, clune returns a message with the `finish_reason` instead of a blank answer. Set `reasoning_effort = ""` for models that do not reason.
 
-Without them, clune uses a hashing embedder and an extractive answer generator, so the full pipeline still runs offline and deterministically.
+Without an API key, clune answers with an extractive fallback (the best-matching sentences, with citations), and without `--embedder` it uses a dependency-free hashing embedder, so the full pipeline still runs offline and deterministically.
 
 ---
 
@@ -97,7 +126,7 @@ Each stage is timed and returned in `timings_ms`, so you can see where latency g
 3. **Sparse search (scatter-gather).** In parallel, the raw query text goes to every shard's BM25 index. Same merge, top `k_sparse` (50).
 4. **Fuse with Reciprocal Rank Fusion.** The two ranked lists are combined using ranks only: `score(d) = sum over lists of 1 / (60 + rank)`.
 5. **Hydrate.** The top `k_rerank` (20) fused chunk ids are looked up in the document store to get text and metadata. Metadata filters are applied here, with 4x over-fetch so filtering does not starve the result.
-6. **Rerank (optional).** A cross-encoder rescores the 20 candidates by reading query and passage together.
+6. **Rerank (optional, `--rerank`).** A cross-encoder rescores the 20 candidates by reading query and passage together; scores appear as `rerank_score` in each source.
 7. **Assemble context.** Take candidates in order, at most 2 chunks per document, until 5 chunks or the 2,000 token budget is reached. Number them `[1]` to `[5]`.
 8. **Generate.** The prompt tells the model to answer only from the numbered sources, cite them, and say "I do not know" otherwise. Temperature 0.
 9. **Return** the answer, the sources with their dense rank, sparse rank and fused score, and per-stage timings.
@@ -255,7 +284,7 @@ clune post-filters with over-fetch. At 100M documents that breaks for selective 
 
 ## 7. Measured results
 
-Measured on a 2-core CPU, no GPU. Timings vary run to run.
+No GPU anywhere. The hashing-embedder eval and the ANN benchmark were measured on a 2-core cloud CPU; the reranker and MiniLM results on the author's laptop CPU. Timings vary run to run.
 
 ### Retrieval quality on the built-in set (`uv run clune eval`)
 
@@ -265,7 +294,40 @@ Measured on a 2-core CPU, no GPU. Timings vary run to run.
 |---|---|---|---|
 | 0.917 | 1.000 | 1.000 | 0.958 |
 
-This is a smoke test, not a benchmark. Twelve queries cannot tell you much about quality; it confirms the pipeline is wired correctly.
+Adding the cross-encoder (`uv run clune eval --rerank`, default `ms-marco-MiniLM-L-6-v2`), laptop CPU:
+
+| Configuration | recall@1 | MRR | retrieval p50 |
+|---|---|---|---|
+| Fusion only | 0.917 | 0.958 | 0.74 ms |
+| Fusion + cross-encoder | 1.000 | 1.000 | 121.8 ms |
+
+Recall@3 was already 1.0, so the reranker found nothing new: it moved the one query whose correct document was 2nd up to 1st. That is exactly a reranker's job (ordering, not recall), at the cost of about 120 ms of CPU time per query.
+
+This is a smoke test, not a benchmark. Twelve queries cannot tell you much about quality; they confirm the pipeline is wired correctly. A real benchmark (BEIR SciFact: 5,183 abstracts, 300 labelled test queries) is the planned next step.
+
+### Semantic embeddings vs hashing (single queries, observed)
+
+Same demo corpus, MiniLM (`all-MiniLM-L6-v2`) instead of the hashing embedder:
+
+| Query | Hashing embedder | MiniLM |
+|---|---|---|
+| "what does nprobe control" | correct doc dense rank 4 (rescued to 1st by BM25 via RRF) | dense rank 1 and sparse rank 1 |
+| "why use reciprocal rank fusion" | tie, a less relevant doc listed first | correct doc clearly first |
+| "how do I shrink vectors to save memory" | n/a | product quantization doc is dense rank 1 despite sharing no key terms |
+
+Query embedding cost rose from about 0.06 ms to 10 to 30 ms on CPU, which is the normal price of a neural encoder and still small next to generation (3 to 4 s).
+
+### Reranker comparison on a paraphrased query (observed)
+
+Query "how do I shrink vectors to save memory", MiniLM index, three rerankers:
+
+| Reranker | DiskANN score | PQ score | PQ rank | Rerank time | Download |
+|---|---|---|---|---|---|
+| ms-marco-MiniLM-L-6-v2 | -3.9 | -10.8 | 4th | 178 ms | 91 MB |
+| ms-marco-MiniLM-L-12-v2 | -3.2 | -9.6 | 4th | 449 ms | 133 MB |
+| BAAI/bge-reranker-base | 0.0065 | 0.0021 | 4th | 1,087 ms | 1.1 GB |
+
+All three ranked the DiskANN passage above the product quantization passage, which is the more direct answer. Because models of different families and sizes agree, the cause is the content, not the model: the DiskANN passage states its purpose in the query's terms ("compressed vectors", "smaller memory bill"), while the PQ passage only describes the mechanism. A 6x slower, 12x larger reranker changed nothing. The fix is better chunks, for example prepending a title or one-line summary to each chunk (contextual chunk headers), not a bigger model. The LLM still led its answer with PQ in every run.
 
 ### ANN trade-off (`uv run clune bench-ann`)
 
@@ -296,6 +358,9 @@ Honest limits, so nothing here is oversold:
 - **BM25 is an in-memory dict** with O(vocabulary) deletes. Real engines use segments and tombstones.
 - **SQLite** is the store. At scale this is a distributed database or object storage.
 - **Shards are threads in one process.** In production each is a separate service with replicas and RPC.
+- **Context always fills `k_final` slots.** There is no relevance cutoff yet, so weak matches can reach the LLM.
+- **Chunks carry no document context.** A chunk that describes a mechanism without naming its purpose can be under-ranked (see the reranker comparison in section 7).
+- **The labelled eval set is 12 queries**, enough to prove wiring, not quality.
 - **No query rewriting** (multi-query, HyDE), access control, caching, or answer-faithfulness checking. Each is a natural next step.
 
 ---
@@ -324,6 +389,8 @@ At 100M documents, around 500M chunks, the dominant problem is memory. Float32 v
 
 **Where does latency go?** Generation dominates. Retrieval targets are tens of milliseconds per stage, run in parallel. Fan-out across shards makes tail latency the key retrieval risk; hedged requests and deadlines address it.
 
+**Did reranking help?** On the labelled set it took recall@1 from 0.917 to 1.0 at about 120 ms extra on CPU; recall@3 was already 1.0, so the gain was purely ordering. On a paraphrased technical query, three different rerankers all preferred the passage whose wording matched the question over the one that directly answered it. That showed the problem was chunk content, so the fix is contextual chunk headers, not a larger reranker.
+
 **Why not put everything in a vector database?** You can. Managed vector databases implement the same ideas (IVF, PQ, HNSW, DiskANN-style indexes, sharding). Knowing the internals is what lets you choose their settings and predict their cost.
 
 ---
@@ -334,14 +401,16 @@ Modules are listed in the order a request flows through them.
 
 ```
 clune/
-  pyproject.toml           uv / hatchling config, extras: ann, models, llm
+  pyproject.toml           uv_build config; extra: models (sentence-transformers); dev group: pytest
+  .env.example             template for .env (OPENROUTER_API_KEY, CLUNE_LLM_MODEL)
+  .gitignore               ignores .env, .venv, local indexes
   uv.lock
   README.md
   src/
     clune/
       __init__.py            public API: RAG, Config, Document, Chunk, QueryResult
       __main__.py            enables `uv run python -m clune`
-      cli.py                 demo, ingest, query, eval, capacity, bench-ann
+      cli.py                 demo, ingest, query, eval, capacity, bench-ann; --rerank flag; loads .env
       config.py              every tunable knob, saved as config.json
       types.py               Document, Chunk
       utils.py               tokenizer, deterministic hashing, stage timer
@@ -355,7 +424,7 @@ clune/
         sharded.py           Shard, ShardedIndex: scatter-gather
       retrieval/
         fusion.py            reciprocal_rank_fusion
-        rerank.py            IdentityReranker, CrossEncoderReranker
+        rerank.py            IdentityReranker, CrossEncoderReranker, make_reranker
         context.py           assemble_context, build_prompt
       generation.py          OpenRouterGenerator, ExtractiveGenerator
       pipeline.py            RAG: ingest, delete, retrieve, query, save, reload
@@ -368,7 +437,8 @@ clune/
   tests/
     test_clune.py          chunking, RRF, idempotency, reload, update, delete,
                            filters, embedder guard, IVF-PQ path, capacity math,
-                           OpenRouter request shape (stubbed, no key needed)
+                           OpenRouter request shape (stubbed, no key needed),
+                           reranker ordering and --rerank wiring
 ```
 
 **Why this split.** Each directory maps to something you would deploy or scale separately in production. `index/` is what runs on shard servers. `retrieval/` runs on the coordinator. `store.py` becomes a database. `generation.py` is already a call to a model API (OpenRouter). `scale/` is offline tooling that never sits in the request path. Dependencies point one way: `pipeline.py` wires everything together, and no lower module imports it.

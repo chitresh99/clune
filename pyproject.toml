@@ -1,7 +1,7 @@
 [project]
 name = "clune"
 version = "0.1.0"
-description = "Add your description here"
+description = "A production-shaped RAG system with hybrid retrieval, sharding and capacity planning"
 readme = "README.md"
 authors = [
     { name = "chitresh99", email = "chitreshpoojary990@gmail.com" }
@@ -9,14 +9,23 @@ authors = [
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=2.4.6",
+    "faiss-cpu>=1.7",
     "openai>=3.68.0",
-    "pytest>=9.2.0",
     "python-dotenv>=1.2.4",
 ]
 
+[project.optional-dependencies]
+models = ["sentence-transformers>=2.2"]
+
 [project.scripts]
-clune = "clune:main"
+clune = "clune.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=9.2.0"]
 
 [build-system]
 requires = ["uv_build>=0.12.21,<0.13.0"]
 build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -58,7 +58,9 @@ class SentenceTransformerEmbedder:
         from sentence_transformers import SentenceTransformer  # type: ignore
 
         self.model = SentenceTransformer(model_name)
-        self.dim = int(self.model.get_sentence_embedding_dimension())
+        # renamed to get_embedding_dimension in newer sentence-transformers; support both
+        get_dim = getattr(self.model, "get_embedding_dimension", None) or self.model.get_sentence_embedding_dimension
+        self.dim = int(get_dim())
         self.name = f"st:{model_name}"
 
     def embed(self, texts: Sequence[str]) -> np.ndarray:

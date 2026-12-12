@@ -134,3 +134,39 @@ def test_generator_selection(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.setenv("CLUNE_LLM_MODEL", "some/other-model")
     assert make_generator(Config()).name == "openrouter:some/other-model"
+
+
+class _ReverseReranker:
+    """Stand-in cross-encoder: scores by reversed fused order, so any reordering is visible."""
+
+    name = "ce:fake"
+
+    def rerank(self, query, candidates):
+        for i, c in enumerate(candidates):
+            c["rerank_score"] = float(i)
+        return sorted(candidates, key=lambda c: -c["rerank_score"])
+
+
+def test_reranker_reorders_and_scores_appear_in_sources(tmp_path):
+    rag = make_rag(tmp_path)
+    plain = rag.retrieve("what does nprobe control")[0]
+    rag.reranker = _ReverseReranker()
+    reranked = rag.retrieve("what does nprobe control")[0]
+    assert [c["chunk_id"] for c in reranked] == [c["chunk_id"] for c in reversed(plain)]
+    r = rag.query("what does nprobe control")
+    assert r.debug["reranker"] == "ce:fake"
+    assert all(s["rerank_score"] is not None for s in r.sources)
+
+
+def test_cli_rerank_flag_wires_cross_encoder(monkeypatch, capsys):
+    import json
+
+    import clune.retrieval.rerank as rr
+    from clune.cli import main
+
+    monkeypatch.setattr(rr, "CrossEncoderReranker", lambda model: _ReverseReranker())
+    main(["eval", "--rerank"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["reranker"] == "ce:fake"
+    main(["eval"])
+    assert json.loads(capsys.readouterr().out)["reranker"] == "identity"

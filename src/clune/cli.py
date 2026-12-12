@@ -15,6 +15,7 @@ from .config import Config
 from .eval.demo_data import DEMO_CORPUS, DEMO_QUERIES
 from .eval.metrics import evaluate
 from .pipeline import RAG
+from .retrieval.rerank import DEFAULT_CE_MODEL, make_reranker
 from .scale.bench_ann import bench_ann
 from .scale.capacity import capacity_plan
 from .types import Document
@@ -32,12 +33,18 @@ def _print(obj) -> None:
     print(json.dumps(obj, indent=2, default=str))
 
 
+def _add_rerank_args(s: argparse.ArgumentParser) -> None:
+    s.add_argument("--rerank", action="store_true", help="rescore the top candidates with a cross-encoder")
+    s.add_argument("--rerank-model", default=DEFAULT_CE_MODEL, help="any sentence-transformers CrossEncoder")
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="clune", description="Single-file RAG with hybrid retrieval.")
     p.add_argument("-v", "--verbose", action="store_true")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("demo", help="ingest a built-in corpus and run sample queries")
+    s = sub.add_parser("demo", help="ingest a built-in corpus and run sample queries")
+    _add_rerank_args(s)
     s = sub.add_parser("ingest", help="ingest a JSONL file of {id, text, metadata}")
     s.add_argument("path")
     s.add_argument("--data", default="./clune_data")
@@ -47,7 +54,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     s.add_argument("question")
     s.add_argument("--data", default="./clune_data")
     s.add_argument("--filter", default=None, help='JSON metadata filter, e.g. \'{"lang": "en"}\'')
-    sub.add_parser("eval", help="recall@k / MRR on the built-in labelled queries")
+    _add_rerank_args(s)
+    s = sub.add_parser("eval", help="recall@k / MRR on the built-in labelled queries")
+    _add_rerank_args(s)
     s = sub.add_parser("capacity", help="sizing for a large corpus")
     s.add_argument("--docs", type=int, default=100_000_000)
     s.add_argument("--chunks-per-doc", type=float, default=5.0)
@@ -70,11 +79,12 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     if a.cmd in ("demo", "eval"):
         with tempfile.TemporaryDirectory() as tmp:
-            rag = RAG(tmp, Config(n_shards=4, chunk_tokens=64, chunk_overlap=8))
+            reranker = make_reranker(a.rerank, a.rerank_model)
+            rag = RAG(tmp, Config(n_shards=4, chunk_tokens=64, chunk_overlap=8), reranker=reranker)
             stats = rag.ingest(Document(d, t, {"topic": d}) for d, t in DEMO_CORPUS)
             again = rag.ingest(Document(d, t, {"topic": d}) for d, t in DEMO_CORPUS)
             if a.cmd == "eval":
-                _print({"ingest": stats, "reingest": again, "metrics": evaluate(rag, DEMO_QUERIES)})
+                _print({"ingest": stats, "reingest": again, "reranker": reranker.name, "metrics": evaluate(rag, DEMO_QUERIES)})
                 return
             _print({"ingest": stats, "reingest_same_docs": again, "stats": rag.stats()})
             for q in ("what does nprobe control", "error code E1043", "why use reciprocal rank fusion"):
@@ -86,7 +96,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         rag.save()
         _print(rag.stats())
     elif a.cmd == "query":
-        rag = RAG(a.data)
+        rag = RAG(a.data, reranker=make_reranker(a.rerank, a.rerank_model))
         r = rag.query(a.question, json.loads(a.filter) if a.filter else None)
         _print(asdict(r))
     elif a.cmd == "capacity":

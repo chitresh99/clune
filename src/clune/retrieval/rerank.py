@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Protocol
 
+DEFAULT_CE_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+
 
 class Reranker(Protocol):
     name: str
@@ -27,7 +29,7 @@ class CrossEncoderReranker:
     is why it only sees the top k_rerank fused candidates, never the corpus.
     """
 
-    def __init__(self, model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2") -> None:
+    def __init__(self, model_name: str = DEFAULT_CE_MODEL) -> None:
         from sentence_transformers import CrossEncoder  # type: ignore
 
         self.model = CrossEncoder(model_name)
@@ -40,3 +42,13 @@ class CrossEncoderReranker:
         for c, s in zip(candidates, scores):
             c["rerank_score"] = float(s)
         return sorted(candidates, key=lambda c: -c["rerank_score"])
+
+
+def make_reranker(enabled: bool, model_name: str = DEFAULT_CE_MODEL) -> Reranker:
+    """IdentityReranker unless enabled; a clear error if sentence-transformers is missing."""
+    if not enabled:
+        return IdentityReranker()
+    try:
+        return CrossEncoderReranker(model_name)
+    except ImportError as e:
+        raise SystemExit("--rerank needs sentence-transformers: run `uv sync --extra models`") from e

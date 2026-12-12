@@ -4,17 +4,17 @@ A Retrieval-Augmented Generation (RAG) system built to be read, run and explaine
 
 ## Contents
 
-1. What RAG is
-2. Quick start
-3. How a query flows
-4. How ingestion works
-5. Engineering decisions
-6. Scaling to 100M documents
-7. Measured results
-8. What this code simplifies on purpose
-9. Explaining it in an interview
-10. Project layout
-11. References
+1. [What RAG is](#1-what-rag-is)
+2. [Quick start](#2-quick-start)
+3. [How a query flows](#3-how-a-query-flows)
+4. [How ingestion works](#4-how-ingestion-works)
+5. [Engineering decisions](#5-engineering-decisions)
+6. [Scaling to 100M documents](#6-scaling-to-100m-documents)
+7. [Measured results](#7-measured-results)
+8. [What this code simplifies on purpose](#8-what-this-code-simplifies-on-purpose)
+9. [Explaining it in an interview](#9-explaining-it-in-an-interview)
+10. [Project layout](#10-project-layout)
+11. [References](#11-references)
 
 ---
 

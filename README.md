@@ -121,6 +121,23 @@ clune/
 
 **Why this split.** Each directory maps to something you would deploy or scale separately in production. `index/` is what runs on shard servers. `retrieval/` runs on the coordinator. `store.py` becomes a database. `generation.py` is already a call to a model API (OpenRouter). `scale/` is offline tooling that never sits in the request path. Dependencies point one way: `pipeline.py` wires everything together, and no lower module imports it.
 
+## Progress and future work
+
+**Done**
+
+- Hybrid retrieval: FAISS dense search and BM25, merged with Reciprocal Rank Fusion
+- Sharded scatter-gather search with idempotent, content-hashed ingestion
+- Semantic embeddings (sentence-transformers) and cross-encoder reranking (`--rerank`)
+- Cited LLM answers through OpenRouter, with an extractive fallback when no key is set
+- Retrieval metrics, an ANN benchmark (IVF-PQ vs exact search) and a capacity planner
+- Measured comparisons of embedders and rerankers (see [docs/TECHNICAL.md](docs/TECHNICAL.md#7-measured-results))
+
+**Next**
+
+1. **A real benchmark (BEIR SciFact).** 5,183 scientific abstracts and 300 labelled test queries, to compare BM25, dense, hybrid and reranked retrieval with nDCG@10, recall@k and MRR. The current labelled set has 12 queries, which proves the pipeline works but not how well it retrieves.
+2. **Contextual chunk headers.** Prepend each chunk with its document title or a one-line summary before embedding and reranking, so a chunk that describes a mechanism also states its purpose. This is the fix the reranker comparison pointed to: three different rerankers under-ranked a correct chunk because its text never said what it was for.
+3. **A relevance cutoff.** Drop candidates below a score threshold instead of always filling all context slots, so weak matches stop reaching the LLM and prompts get shorter and cheaper.
+
 ## Documentation
 
 [docs/TECHNICAL.md](docs/TECHNICAL.md) covers:
